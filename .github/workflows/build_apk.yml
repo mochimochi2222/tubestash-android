@@ -10,6 +10,7 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,18 +23,19 @@ jobs:
       - name: Install system dependencies for Buildozer
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev cmake libffi-dev libssl-dev lld
+          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf automake libtool libtool-bin pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev cmake libffi-dev libssl-dev lld
           pip install --break-system-packages --upgrade pip wheel setuptools cython==0.29.36 buildozer
 
       - name: Build debug APK
         working-directory: TubeStash_Android_Kivy
         env:
           BUILDOZER_WARN_ON_ROOT: "1"
+          ACLOCAL_PATH: "/usr/share/aclocal"
         run: |
           mkdir -p /home/runner/.buildozer/android/platform
           ln -sfn /usr/local/lib/android/sdk/ndk/27.3.13750724 /home/runner/.buildozer/android/platform/android-ndk-r28c
           set -o pipefail
-          buildozer android debug 2>&1 | tee build.log || (echo "=== ERROR TAIL ==="; grep -iE "error:|exception|failed|no such file|permission denied|cython" build.log | tail -n 30; exit 1)
+          buildozer android debug 2>&1 | tee build.log || (echo "=== LAST 60 LINES ==="; tail -n 60 build.log; exit 1)
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
