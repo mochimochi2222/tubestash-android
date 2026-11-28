@@ -32,7 +32,8 @@ jobs:
         run: |
           mkdir -p /home/runner/.buildozer/android/platform
           ln -sfn /usr/local/lib/android/sdk/ndk/27.3.13750724 /home/runner/.buildozer/android/platform/android-ndk-r28c
-          buildozer android debug
+          set -o pipefail
+          buildozer android debug 2>&1 | tee build.log || (echo "=== ERROR TAIL ==="; grep -iE "error:|exception|failed|no such file|permission denied|cython" build.log | tail -n 30; exit 1)
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
