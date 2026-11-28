@@ -29,11 +29,11 @@ jobs:
         working-directory: TubeStash_Android_Kivy
         env:
           BUILDOZER_WARN_ON_ROOT: "1"
-          ANDROIDSDK: "/usr/local/lib/android/sdk"
-          ANDROIDNDK: "/usr/local/lib/android/sdk/ndk/27.3.13750724"
-          ANDROID_HOME: "/usr/local/lib/android/sdk"
-          ANDROID_NDK_HOME: "/usr/local/lib/android/sdk/ndk/27.3.13750724"
         run: |
+          export ANDROIDSDK="/usr/local/lib/android/sdk"
+          export ANDROIDNDK="/usr/local/lib/android/sdk/ndk/27.3.13750724"
+          export ANDROID_HOME="/usr/local/lib/android/sdk"
+          export ANDROID_NDK_HOME="/usr/local/lib/android/sdk/ndk/27.3.13750724"
           buildozer android debug
 
       - name: Upload APK artifact
