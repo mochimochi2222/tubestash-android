@@ -1,7 +1,6 @@
 """TubeStash Android (Kivy) 最小実行プロトタイプ"""
 
 from pathlib import Path
-import os
 import sqlite3
 from datetime import datetime
 
@@ -138,8 +137,7 @@ class TubeStashAndroidApp(App):
             return
 
         lines = [f"#{r[0]} [{r[3]}] {r[2]} ({r[1]})" for r in rows]
-        self.history_label.text = "
-".join(lines)
+        self.history_label.text = "\n".join(lines)
 
 
 if __name__ == "__main__":
