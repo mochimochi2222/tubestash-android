@@ -1,4 +1,4 @@
-"""TubeStash v2.0 — メディア管理・取得ツール (Android Kivy 完全版UI)"""
+"""TubeStash v2.0 — メディア管理・取得ツール (Android Kivy UI 修正版)"""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from typing import Any
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
 from kivy.core.text import LabelBase
-from kivy.core.window import Window
 from kivy.graphics import Color, Line, Rectangle
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
@@ -28,7 +28,6 @@ from kivy.uix.widget import Widget
 from kivy.utils import get_color_from_hex, platform
 
 
-# カラーパレット（デスクトップ v2.0 ダークUI準拠）
 BG_MAIN = get_color_from_hex("#0B111E")
 BG_SIDEBAR = get_color_from_hex("#070C16")
 BG_CARD = get_color_from_hex("#11192B")
@@ -39,9 +38,6 @@ ACCENT_BLUE = get_color_from_hex("#1DA1F2")
 ACCENT_BLUE_DARK = get_color_from_hex("#1478B8")
 TEXT_PRIMARY = get_color_from_hex("#F1F5F9")
 TEXT_MUTED = get_color_from_hex("#94A3B8")
-SUCCESS_GREEN = get_color_from_hex("#22C55E")
-WARN_AMBER = get_color_from_hex("#F59E0B")
-DANGER_RED = get_color_from_hex("#EF4444")
 
 
 def resolve_jp_font() -> str | None:
@@ -69,6 +65,50 @@ def resolve_jp_font() -> str | None:
     return None
 
 
+def read_clipboard_text() -> str:
+    """Kivy Clipboard と Android ClipboardManager の両方からテキスト取得を試みる。"""
+    try:
+        txt = Clipboard.paste()
+        if txt and str(txt).strip():
+            return str(txt).strip()
+    except Exception:
+        pass
+
+    if platform == "android":
+        try:
+            from android.runnable import run_on_ui_thread  # type: ignore
+            from jnius import autoclass  # type: ignore
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            result: dict[str, str] = {"text": ""}
+            done = threading.Event()
+
+            @run_on_ui_thread
+            def _fetch():
+                try:
+                    activity = PythonActivity.mActivity
+                    cm = activity.getSystemService(Context.CLIPBOARD_SERVICE)
+                    if cm is not None and cm.hasPrimaryClip():
+                        clip = cm.getPrimaryClip()
+                        if clip is not None and clip.getItemCount() > 0:
+                            item = clip.getItemAt(0)
+                            cs = item.coerceToText(activity)
+                            if cs is not None:
+                                result["text"] = str(cs.toString())
+                finally:
+                    done.set()
+
+            _fetch()
+            done.wait(timeout=1.5)
+            if result["text"].strip():
+                return result["text"].strip()
+        except Exception:
+            pass
+
+    return ""
+
+
 def default_data_dir(app: App | None = None) -> Path:
     if platform == "android":
         try:
@@ -82,26 +122,24 @@ def default_data_dir(app: App | None = None) -> Path:
 
 
 class CardBox(BoxLayout):
-    """角丸風ボーダー＆ダーク背景カード。"""
+    """ダーク背景＋枠線のカードコンテナ。"""
 
     def __init__(self, bg_color=BG_CARD, border_color=BORDER_SUBTLE, **kwargs):
         super().__init__(**kwargs)
-        self._bg_color = bg_color
-        self._border_color = border_color
         with self.canvas.before:
-            self._c_bg = Color(*self._bg_color)
+            self._c_bg = Color(*bg_color)
             self._rect = Rectangle(pos=self.pos, size=self.size)
-            self._c_bd = Color(*self._border_color)
-            self._line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.1)
-        self.bind(pos=self._sync_canvas, size=self._sync_canvas)
+            self._c_bd = Color(*border_color)
+            self._line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0)
+        self.bind(pos=self._sync, size=self._sync)
 
-    def _sync_canvas(self, *_args):
+    def _sync(self, *_args):
         self._rect.pos = self.pos
         self._rect.size = self.size
         self._line.rectangle = (self.x, self.y, self.width, self.height)
 
 
-class DashedPreviewBox(BoxLayout):
+class PreviewBox(BoxLayout):
     """メディア情報・プレビュー枠。"""
 
     def __init__(self, font_name: str | None = None, **kwargs):
@@ -120,7 +158,7 @@ class DashedPreviewBox(BoxLayout):
             Color(*BG_INPUT)
             self._bg = Rectangle(pos=self.pos, size=self.size)
             Color(*BORDER_SUBTLE)
-            self._bd = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0, dash_length=6, dash_space=4)
+            self._bd = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0)
         self.bind(pos=self._sync, size=self._sync)
 
     def _sync(self, *_args):
@@ -133,7 +171,7 @@ class DashedPreviewBox(BoxLayout):
 
 
 class StyledButton(Button):
-    """テーマに合わせたボタン。"""
+    """ダークテーマ用ボタン。"""
 
     def __init__(
         self,
@@ -154,11 +192,10 @@ class StyledButton(Button):
             **kwargs,
         )
         self._bg = bg_color
-        self._bd = border_color
         with self.canvas.before:
             self._c_bg = Color(*self._bg)
             self._rect = Rectangle(pos=self.pos, size=self.size)
-            self._c_bd = Color(*self._bd)
+            Color(*border_color)
             self._line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0)
         self.bind(pos=self._sync, size=self._sync, state=self._on_state)
 
@@ -175,11 +212,12 @@ class StyledButton(Button):
 
 
 class StyledInput(TextInput):
-    """ダーク入力フィールド。"""
+    """Android標準ペーストにも対応した入力欄。"""
 
     def __init__(self, font_name: str | None = None, **kwargs):
         super().__init__(
             font_name=font_name,
+            allow_copy=True,
             background_normal="",
             background_active="",
             background_color=BG_INPUT,
@@ -269,12 +307,11 @@ class DatabaseManager:
                 )
                 """
             )
-            default_presets = [
+            for name, mode, fmt, qual in [
                 ("高画質MP4 (1080p)", "動画モード (Video)", "mp4", "1080p"),
                 ("標準MP4 (720p)", "動画モード (Video)", "mp4", "720p"),
                 ("高音質MP3 (320kbps)", "音声モード (Audio)", "mp3", "320kbps"),
-            ]
-            for name, mode, fmt, qual in default_presets:
+            ]:
                 cur.execute(
                     "INSERT OR IGNORE INTO presets (name, mode, fmt, quality) VALUES (?, ?, ?, ?)",
                     (name, mode, fmt, qual),
@@ -448,33 +485,31 @@ class TubeStashApp(App):
         self.db = DatabaseManager(self.data_dir / "tubestash_v2.db")
         self.save_dir = self.db.get_setting("save_dir", default_dl_dir)
         self.concurrent_limit = int(self.db.get_setting("concurrent_limit", "1"))
-        self.auto_clear_done = self.db.get_setting("auto_clear_done", "1") == "1"
 
-        # ダウンロード制御フラグ
         self._dl_thread: threading.Thread | None = None
         self._pause_event = threading.Event()
-        self._pause_event.set()  # set = 実行可, clear = 一時停止
+        self._pause_event.set()
         self._cancel_flag = False
-        self._active_item_id: int | None = None
 
-        # メタデータ状態
         self._meta_title = "未読み込み"
         self._meta_author = "-"
         self._meta_duration = "-"
         self._meta_res = "-"
 
-        # ルートレイアウト（左サイドバー + 右メイン領域）
         root = BoxLayout(orientation="horizontal")
         with root.canvas.before:
             Color(*BG_MAIN)
             self._root_bg = Rectangle(pos=root.pos, size=root.size)
-        root.bind(pos=lambda i, v: setattr(self._root_bg, "pos", v), size=lambda i, v: setattr(self._root_bg, "size", v))
+        root.bind(
+            pos=lambda _i, v: setattr(self._root_bg, "pos", v),
+            size=lambda _i, v: setattr(self._root_bg, "size", v),
+        )
 
         self.sidebar = self._build_sidebar()
         root.add_widget(self.sidebar)
 
         right_pane = BoxLayout(orientation="vertical")
-        self.content_container = BoxLayout(orientation="vertical", padding=[16, 14, 16, 8], spacing=10)
+        self.content_container = BoxLayout(orientation="vertical", padding=[14, 12, 14, 6], spacing=8)
         right_pane.add_widget(self.content_container)
 
         self.bottom_bar = self._build_bottom_bar()
@@ -483,11 +518,10 @@ class TubeStashApp(App):
         root.add_widget(right_pane)
 
         self.nav_buttons: dict[str, Button] = {}
-        self._rebuild_sidebar_buttons()
         self.switch_page("home")
         return root
 
-    def _lbl(self, text: str, color=TEXT_PRIMARY, bold: bool = False, size_hint_y=None, height=28, halign="left", **kw):
+    def _lbl(self, text: str, color=TEXT_PRIMARY, bold: bool = False, size_hint_y=None, height=26, halign="left", **kw):
         lbl = Label(
             text=text,
             color=color,
@@ -503,20 +537,18 @@ class TubeStashApp(App):
         return lbl
 
     def _build_sidebar(self) -> BoxLayout:
-        sidebar = BoxLayout(orientation="vertical", size_hint_x=None, width=190, padding=[10, 16, 10, 16], spacing=6)
+        sidebar = BoxLayout(orientation="vertical", size_hint_x=None, width=185, padding=[10, 14, 10, 14], spacing=6)
         with sidebar.canvas.before:
             Color(*BG_SIDEBAR)
             self._sb_bg = Rectangle(pos=sidebar.pos, size=sidebar.size)
-            Color(*BORDER_SUBTLE)
-            self._sb_line = Line(points=[sidebar.right, sidebar.y, sidebar.right, sidebar.top], width=1)
         sidebar.bind(
-            pos=lambda i, v: (setattr(self._sb_bg, "pos", v), setattr(self._sb_line, "points", [i.right, i.y, i.right, i.top])),
-            size=lambda i, v: (setattr(self._sb_bg, "size", v), setattr(self._sb_line, "points", [i.right, i.y, i.right, i.top])),
+            pos=lambda _i, v: setattr(self._sb_bg, "pos", v),
+            size=lambda _i, v: setattr(self._sb_bg, "size", v),
         )
 
-        sidebar.add_widget(self._lbl("TubeStash", color=TEXT_PRIMARY, bold=True, height=30))
-        sidebar.add_widget(self._lbl("Version 2.0 / Mobile Kivy", color=TEXT_MUTED, height=22))
-        sidebar.add_widget(Widget(size_hint_y=None, height=10))
+        sidebar.add_widget(self._lbl("TubeStash", color=TEXT_PRIMARY, bold=True, height=28))
+        sidebar.add_widget(self._lbl("Version 2.0 / Mobile Kivy", color=TEXT_MUTED, height=20))
+        sidebar.add_widget(Widget(size_hint_y=None, height=8))
 
         self.nav_list_box = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None)
         self.nav_list_box.bind(minimum_height=self.nav_list_box.setter("height"))
@@ -536,27 +568,25 @@ class TubeStashApp(App):
                 text_color=TEXT_PRIMARY if is_active else TEXT_MUTED,
                 border_color=ACCENT_BLUE if is_active else BG_SIDEBAR,
                 size_hint_y=None,
-                height=42,
+                height=40,
                 halign="left",
             )
-            btn.bind(size=lambda inst, val: setattr(inst, "text_size", (val[0] - 12, None)))
+            btn.bind(size=lambda inst, val: setattr(inst, "text_size", (max(val[0] - 12, 10), None)))
             btn.bind(on_press=lambda _inst, k=key: self.switch_page(k))
             self.nav_buttons[key] = btn
             self.nav_list_box.add_widget(btn)
 
     def _build_bottom_bar(self) -> BoxLayout:
-        bar = BoxLayout(orientation="vertical", size_hint_y=None, height=74, padding=[16, 4, 16, 10], spacing=6)
+        bar = BoxLayout(orientation="vertical", size_hint_y=None, height=76, padding=[14, 4, 14, 8], spacing=6)
         with bar.canvas.before:
             Color(*BG_MAIN)
             self._bb_bg = Rectangle(pos=bar.pos, size=bar.size)
-            Color(*BORDER_SUBTLE)
-            self._bb_line = Line(points=[bar.x, bar.top, bar.right, bar.top], width=1)
         bar.bind(
-            pos=lambda i, v: (setattr(self._bb_bg, "pos", v), setattr(self._bb_line, "points", [v[0], v[1] + bar.height, v[0] + bar.width, v[1] + bar.height])),
-            size=lambda i, v: (setattr(self._bb_bg, "size", v), setattr(self._bb_line, "points", [bar.x, bar.top, bar.right, bar.top])),
+            pos=lambda _i, v: setattr(self._bb_bg, "pos", v),
+            size=lambda _i, v: setattr(self._bb_bg, "size", v),
         )
 
-        top_row = BoxLayout(orientation="horizontal", spacing=10, size_hint_y=None, height=40)
+        top_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
         self.bottom_status_lbl = self._lbl("待機中", color=TEXT_MUTED, height=36)
         top_row.add_widget(self.bottom_status_lbl)
 
@@ -566,7 +596,7 @@ class TubeStashApp(App):
             bg_color=ACCENT_BLUE,
             border_color=ACCENT_BLUE,
             size_hint=(None, None),
-            size=(150, 38),
+            size=(145, 38),
         )
         self.start_btn.bind(on_press=self._on_start_download)
 
@@ -575,7 +605,7 @@ class TubeStashApp(App):
             font_name=self.font_name,
             bg_color=BG_INPUT,
             size_hint=(None, None),
-            size=(105, 38),
+            size=(100, 38),
         )
         self.pause_btn.bind(on_press=self._on_pause_download)
 
@@ -584,7 +614,7 @@ class TubeStashApp(App):
             font_name=self.font_name,
             bg_color=BG_INPUT,
             size_hint=(None, None),
-            size=(105, 38),
+            size=(100, 38),
         )
         self.cancel_btn.bind(on_press=self._on_cancel_download)
 
@@ -615,33 +645,44 @@ class TubeStashApp(App):
     def _show_popup(self, title: str, message: str) -> None:
         body = BoxLayout(orientation="vertical", padding=14, spacing=10)
         body.add_widget(self._lbl(message, color=TEXT_PRIMARY, height=70))
-        ok_btn = StyledButton(text="閉じる", font_name=self.font_name, bg_color=ACCENT_BLUE, border_color=ACCENT_BLUE, size_hint_y=None, height=40)
-        pop = Popup(title=title, title_font=self.font_name or "Roboto", content=body, size_hint=(0.75, 0.42), background_color=BG_CARD)
+        ok_btn = StyledButton(
+            text="閉じる",
+            font_name=self.font_name,
+            bg_color=ACCENT_BLUE,
+            border_color=ACCENT_BLUE,
+            size_hint_y=None,
+            height=40,
+        )
+        pop = Popup(
+            title=title,
+            title_font=self.font_name or "Roboto",
+            content=body,
+            size_hint=(0.75, 0.42),
+            background_color=BG_CARD,
+        )
         ok_btn.bind(on_press=pop.dismiss)
         body.add_widget(ok_btn)
         pop.open()
 
-    # ---------------- ホーム画面 ----------------
     def _page_home(self) -> Widget:
         scroll = ScrollView(do_scroll_x=False)
-        wrap = BoxLayout(orientation="vertical", spacing=12, size_hint_y=None, padding=[0, 0, 0, 12])
+        wrap = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None, padding=[0, 0, 0, 12])
         wrap.bind(minimum_height=wrap.setter("height"))
 
-        # 上部カード：URL / ローカルメディア読み込み
-        top_card = CardBox(orientation="vertical", padding=14, spacing=8, size_hint_y=None, height=122)
-        top_card.add_widget(self._lbl("URL / ローカルメディア読み込み", color=TEXT_PRIMARY, bold=True, height=26))
+        top_card = CardBox(orientation="vertical", padding=12, spacing=8, size_hint_y=None, height=126)
+        top_card.add_widget(self._lbl("URL / ローカルメディア読み込み", color=TEXT_PRIMARY, bold=True, height=24))
 
-        url_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=42)
+        url_row = BoxLayout(orientation="horizontal", spacing=6, size_hint_y=None, height=42)
         self.url_input = StyledInput(
             font_name=self.font_name,
-            hint_text="動画・音声URL またはローカルファイルパスを入力...",
+            hint_text="長押しで貼り付け または URLを入力...",
             multiline=False,
         )
-        paste_btn = StyledButton(text="貼り付け", font_name=self.font_name, size_hint_x=None, width=84)
+        paste_btn = StyledButton(text="貼り付け", font_name=self.font_name, size_hint_x=None, width=82)
         paste_btn.bind(on_press=self._on_paste_url)
 
-        pick_btn = StyledButton(text="ファイル選択", font_name=self.font_name, size_hint_x=None, width=96)
-        pick_btn.bind(on_press=self._on_pick_file)
+        sample_btn = StyledButton(text="サンプル", font_name=self.font_name, size_hint_x=None, width=82)
+        sample_btn.bind(on_press=self._on_insert_sample_url)
 
         load_btn = StyledButton(
             text="情報を読み込む",
@@ -649,45 +690,44 @@ class TubeStashApp(App):
             bg_color=ACCENT_BLUE,
             border_color=ACCENT_BLUE,
             size_hint_x=None,
-            width=126,
+            width=120,
         )
         load_btn.bind(on_press=self._on_load_metadata)
 
         url_row.add_widget(self.url_input)
         url_row.add_widget(paste_btn)
-        url_row.add_widget(pick_btn)
+        url_row.add_widget(sample_btn)
         url_row.add_widget(load_btn)
         top_card.add_widget(url_row)
 
-        self.home_status_lbl = self._lbl("URLまたはローカルメディアを指定して「情報を読み込む」を押してください。", color=TEXT_MUTED, height=24)
+        self.home_status_lbl = self._lbl("URLを入力または貼り付けて「情報を読み込む」を押してください。", color=TEXT_MUTED, height=22)
         top_card.add_widget(self.home_status_lbl)
         wrap.add_widget(top_card)
 
-        # 下部2カラム：左プレビュー / 右出力・保存設定
-        cols = BoxLayout(orientation="horizontal", spacing=12, size_hint_y=None, height=340)
+        cols = BoxLayout(orientation="horizontal", spacing=10, size_hint_y=None, height=330)
 
-        left_card = CardBox(orientation="vertical", padding=14, spacing=8, size_hint_x=0.46)
-        left_card.add_widget(self._lbl("メディア情報・プレビュー", color=TEXT_PRIMARY, bold=True, height=26))
-        self.preview_box = DashedPreviewBox(font_name=self.font_name, size_hint_y=None, height=130)
+        left_card = CardBox(orientation="vertical", padding=12, spacing=6, size_hint_x=0.45)
+        left_card.add_widget(self._lbl("メディア情報・プレビュー", color=TEXT_PRIMARY, bold=True, height=24))
+        self.preview_box = PreviewBox(font_name=self.font_name, size_hint_y=None, height=120)
         self.preview_box.set_preview(self._meta_title)
         left_card.add_widget(self.preview_box)
 
-        self.meta_title_lbl = self._lbl(f"タイトル: {self._meta_title}", color=TEXT_MUTED, height=24)
-        self.meta_author_lbl = self._lbl(f"投稿者 / 取得元: {self._meta_author}", color=TEXT_MUTED, height=24)
-        self.meta_dur_lbl = self._lbl(f"再生時間: {self._meta_duration}", color=TEXT_MUTED, height=24)
-        self.meta_res_lbl = self._lbl(f"解像度・情報: {self._meta_res}", color=TEXT_MUTED, height=24)
+        self.meta_title_lbl = self._lbl(f"タイトル: {self._meta_title}", color=TEXT_MUTED, height=22)
+        self.meta_author_lbl = self._lbl(f"投稿者 / 取得元: {self._meta_author}", color=TEXT_MUTED, height=22)
+        self.meta_dur_lbl = self._lbl(f"再生時間: {self._meta_duration}", color=TEXT_MUTED, height=22)
+        self.meta_res_lbl = self._lbl(f"解像度・情報: {self._meta_res}", color=TEXT_MUTED, height=22)
         left_card.add_widget(self.meta_title_lbl)
         left_card.add_widget(self.meta_author_lbl)
         left_card.add_widget(self.meta_dur_lbl)
         left_card.add_widget(self.meta_res_lbl)
         cols.add_widget(left_card)
 
-        right_card = CardBox(orientation="vertical", padding=14, spacing=8, size_hint_x=0.54)
-        right_card.add_widget(self._lbl("出力・保存設定", color=TEXT_PRIMARY, bold=True, height=26))
+        right_card = CardBox(orientation="vertical", padding=12, spacing=7, size_hint_x=0.55)
+        right_card.add_widget(self._lbl("出力・保存設定", color=TEXT_PRIMARY, bold=True, height=24))
 
         def add_form_row(label_text: str, widget: Widget, row_h: int = 36):
             row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=row_h)
-            lbl = self._lbl(label_text, color=TEXT_MUTED, size_hint_x=None, width=110, height=row_h)
+            lbl = self._lbl(label_text, color=TEXT_MUTED, size_hint_x=None, width=108, height=row_h)
             row.add_widget(lbl)
             row.add_widget(widget)
             right_card.add_widget(row)
@@ -719,13 +759,13 @@ class TubeStashApp(App):
 
         dir_row = BoxLayout(orientation="horizontal", spacing=6)
         self.savedir_input = StyledInput(font_name=self.font_name, text=self.save_dir, multiline=False)
-        browse_btn = StyledButton(text="参照", font_name=self.font_name, size_hint_x=None, width=64)
+        browse_btn = StyledButton(text="参照", font_name=self.font_name, size_hint_x=None, width=60)
         browse_btn.bind(on_press=self._on_browse_savedir)
         dir_row.add_widget(self.savedir_input)
         dir_row.add_widget(browse_btn)
         add_form_row("保存先フォルダ", dir_row)
 
-        add_q_btn = StyledButton(text="キューに追加", font_name=self.font_name, bg_color=BG_INPUT, size_hint_y=None, height=40)
+        add_q_btn = StyledButton(text="キューに追加", font_name=self.font_name, bg_color=BG_INPUT, size_hint_y=None, height=38)
         add_q_btn.bind(on_press=self._on_add_to_queue)
         right_card.add_widget(add_q_btn)
 
@@ -748,19 +788,18 @@ class TubeStashApp(App):
             self.quality_spinner.text = "1080p"
 
     def _on_paste_url(self, _btn) -> None:
-        from kivy.core.clipboard import Clipboard
-        clip = (Clipboard.paste() or "").strip()
+        clip = read_clipboard_text()
         if clip:
             self.url_input.text = clip
+            self.url_input.focus = True
             self.home_status_lbl.text = "クリップボードから貼り付けました。"
         else:
-            self.home_status_lbl.text = "クリップボードが空です。"
+            self.url_input.focus = True
+            self.home_status_lbl.text = "貼り付けできませんでした。入力欄を長押しして「貼り付け」を押してください。"
 
-    def _on_pick_file(self, _btn) -> None:
-        # Android/Kivy 環境で安全に選択できるサンプル/保存先パスを補助入力
-        sample_dir = str(Path(self.savedir_input.text.strip() or self.save_dir))
-        self.url_input.text = f"{sample_dir}/sample_media.mp4"
-        self.home_status_lbl.text = "ローカルメディアパス候補を入力しました。"
+    def _on_insert_sample_url(self, _btn) -> None:
+        self.url_input.text = "https://example.com/sample_video.mp4"
+        self.home_status_lbl.text = "サンプルURLを入力しました。"
 
     def _on_browse_savedir(self, _btn) -> None:
         self._show_popup("保存先フォルダ", f"現在の保存先:\n{self.savedir_input.text}\n\n必要に応じて直接パスを編集できます。")
@@ -807,7 +846,6 @@ class TubeStashApp(App):
         self.home_status_lbl.text = f"キューに追加しました (#{item_id}): {title}.{fmt}"
         self.bottom_status_lbl.text = f"キュー待機中: {title}.{fmt}"
 
-    # ---------------- ダウンロード制御 ----------------
     def _on_start_download(self, _btn) -> None:
         if self._dl_thread and self._dl_thread.is_alive():
             self._pause_event.set()
@@ -817,7 +855,6 @@ class TubeStashApp(App):
 
         queue = self.db.list_queue()
         if not queue:
-            # ホームに入力があれば即キューに入れて開始
             url = getattr(self, "url_input", None).text.strip() if hasattr(self, "url_input") else ""
             if url:
                 title = self.filename_input.text.strip() or "media_item"
@@ -859,7 +896,6 @@ class TubeStashApp(App):
                 break
             item_id = item["id"]
             title = f"{item['title']}.{item['fmt']}"
-            self._active_item_id = item_id
             self.db.update_queue_status(item_id, "処理中", 0.0)
 
             for pct in range(0, 101, 10):
@@ -890,7 +926,6 @@ class TubeStashApp(App):
                     pass
                 self.db.move_queue_to_history(item_id, "完了")
 
-        self._active_item_id = None
         Clock.schedule_once(
             lambda _dt: (
                 setattr(self.bottom_status_lbl, "text", "待機中（完了）" if not self._cancel_flag else "キャンセル済み"),
@@ -899,10 +934,9 @@ class TubeStashApp(App):
             0,
         )
 
-    # ---------------- サブ画面群 ----------------
     def _page_history(self) -> Widget:
-        box = BoxLayout(orientation="vertical", spacing=10)
-        head = BoxLayout(orientation="horizontal", size_hint_y=None, height=40)
+        box = BoxLayout(orientation="vertical", spacing=8)
+        head = BoxLayout(orientation="horizontal", size_hint_y=None, height=38)
         head.add_widget(self._lbl("ダウンロード履歴", color=TEXT_PRIMARY, bold=True, height=36))
         clr_btn = StyledButton(text="履歴をクリア", font_name=self.font_name, size_hint_x=None, width=120)
         clr_btn.bind(on_press=lambda _b: (self.db.clear_history(), self.switch_page("history")))
@@ -914,22 +948,22 @@ class TubeStashApp(App):
         list_box.bind(minimum_height=list_box.setter("height"))
         rows = self.db.list_history()
         if not rows:
-            card = CardBox(orientation="vertical", padding=14, size_hint_y=None, height=64)
-            card.add_widget(self._lbl("ダウンロード履歴はまだありません。", color=TEXT_MUTED, height=32))
+            card = CardBox(orientation="vertical", padding=12, size_hint_y=None, height=58)
+            card.add_widget(self._lbl("ダウンロード履歴はまだありません。", color=TEXT_MUTED, height=30))
             list_box.add_widget(card)
         else:
             for r in rows:
-                card = CardBox(orientation="vertical", padding=12, spacing=4, size_hint_y=None, height=76)
-                card.add_widget(self._lbl(f"[{r['status']}] {r['title']}.{r['fmt']}  ({r['quality']})", color=TEXT_PRIMARY, bold=True, height=24))
-                card.add_widget(self._lbl(f"URL: {r['source_url']}  |  {r['completed_at']}", color=TEXT_MUTED, height=22))
+                card = CardBox(orientation="vertical", padding=10, spacing=4, size_hint_y=None, height=72)
+                card.add_widget(self._lbl(f"[{r['status']}] {r['title']}.{r['fmt']}  ({r['quality']})", color=TEXT_PRIMARY, bold=True, height=22))
+                card.add_widget(self._lbl(f"URL: {r['source_url']}  |  {r['completed_at']}", color=TEXT_MUTED, height=20))
                 list_box.add_widget(card)
         scroll.add_widget(list_box)
         box.add_widget(scroll)
         return box
 
     def _page_queue(self) -> Widget:
-        box = BoxLayout(orientation="vertical", spacing=10)
-        head = BoxLayout(orientation="horizontal", size_hint_y=None, height=40)
+        box = BoxLayout(orientation="vertical", spacing=8)
+        head = BoxLayout(orientation="horizontal", size_hint_y=None, height=38)
         head.add_widget(self._lbl("キュー管理", color=TEXT_PRIMARY, bold=True, height=36))
         clr_btn = StyledButton(text="キューをクリア", font_name=self.font_name, size_hint_x=None, width=130)
         clr_btn.bind(on_press=lambda _b: (self.db.clear_queue(), self.switch_page("queue")))
@@ -941,24 +975,24 @@ class TubeStashApp(App):
         list_box.bind(minimum_height=list_box.setter("height"))
         items = self.db.list_queue()
         if not items:
-            card = CardBox(orientation="vertical", padding=14, size_hint_y=None, height=64)
-            card.add_widget(self._lbl("現在のキューにアイテムはありません。", color=TEXT_MUTED, height=32))
+            card = CardBox(orientation="vertical", padding=12, size_hint_y=None, height=58)
+            card.add_widget(self._lbl("現在のキューにアイテムはありません。", color=TEXT_MUTED, height=30))
             list_box.add_widget(card)
         else:
             for it in items:
-                card = CardBox(orientation="vertical", padding=12, spacing=4, size_hint_y=None, height=78)
-                card.add_widget(self._lbl(f"#{it['id']} [{it['status']}] {it['title']}.{it['fmt']} — {int(it['progress'])}%", color=TEXT_PRIMARY, bold=True, height=24))
-                card.add_widget(self._lbl(f"{it['mode']} / {it['quality']}  |  {it['source_url']}", color=TEXT_MUTED, height=22))
+                card = CardBox(orientation="vertical", padding=10, spacing=4, size_hint_y=None, height=74)
+                card.add_widget(self._lbl(f"#{it['id']} [{it['status']}] {it['title']}.{it['fmt']} — {int(it['progress'])}%", color=TEXT_PRIMARY, bold=True, height=22))
+                card.add_widget(self._lbl(f"{it['mode']} / {it['quality']}  |  {it['source_url']}", color=TEXT_MUTED, height=20))
                 list_box.add_widget(card)
         scroll.add_widget(list_box)
         box.add_widget(scroll)
         return box
 
     def _page_presets(self) -> Widget:
-        box = BoxLayout(orientation="vertical", spacing=10)
-        box.add_widget(self._lbl("プリセット管理", color=TEXT_PRIMARY, bold=True, height=32))
+        box = BoxLayout(orientation="vertical", spacing=8)
+        box.add_widget(self._lbl("プリセット管理", color=TEXT_PRIMARY, bold=True, height=30))
 
-        add_card = CardBox(orientation="horizontal", padding=10, spacing=8, size_hint_y=None, height=62)
+        add_card = CardBox(orientation="horizontal", padding=10, spacing=8, size_hint_y=None, height=58)
         preset_name = StyledInput(font_name=self.font_name, hint_text="プリセット名を入力...", multiline=False)
         preset_mode = StyledSpinner(font_name=self.font_name, text="動画モード (Video)", values=("動画モード (Video)", "音声モード (Audio)"), size_hint_x=0.55)
         save_p_btn = StyledButton(text="追加/更新", font_name=self.font_name, bg_color=ACCENT_BLUE, border_color=ACCENT_BLUE, size_hint_x=None, width=100)
@@ -977,8 +1011,8 @@ class TubeStashApp(App):
         grid = GridLayout(cols=1, spacing=8, size_hint_y=None)
         grid.bind(minimum_height=grid.setter("height"))
         for p in self.db.list_presets():
-            card = CardBox(orientation="horizontal", padding=12, spacing=10, size_hint_y=None, height=64)
-            card.add_widget(self._lbl(f"{p['name']}  —  {p['mode']} / {p['fmt']} / {p['quality']}", color=TEXT_PRIMARY, height=36))
+            card = CardBox(orientation="horizontal", padding=10, spacing=10, size_hint_y=None, height=60)
+            card.add_widget(self._lbl(f"{p['name']}  —  {p['mode']} / {p['fmt']} / {p['quality']}", color=TEXT_PRIMARY, height=34))
             apply_btn = StyledButton(text="ホームに適用", font_name=self.font_name, size_hint=(None, None), size=(110, 36))
             apply_btn.bind(on_press=lambda _b, pr=p: self._apply_preset_and_go_home(pr))
             card.add_widget(apply_btn)
@@ -998,24 +1032,24 @@ class TubeStashApp(App):
         self.home_status_lbl.text = f"プリセット「{pr['name']}」を適用しました。"
 
     def _page_settings(self) -> Widget:
-        card = CardBox(orientation="vertical", padding=16, spacing=12, size_hint_y=None, height=280)
-        card.add_widget(self._lbl("設定", color=TEXT_PRIMARY, bold=True, height=30))
+        card = CardBox(orientation="vertical", padding=14, spacing=10, size_hint_y=None, height=260)
+        card.add_widget(self._lbl("設定", color=TEXT_PRIMARY, bold=True, height=28))
 
-        row1 = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=42)
-        row1.add_widget(self._lbl("既定の保存先", color=TEXT_MUTED, size_hint_x=None, width=120, height=40))
+        row1 = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
+        row1.add_widget(self._lbl("既定の保存先", color=TEXT_MUTED, size_hint_x=None, width=115, height=38))
         dir_in = StyledInput(font_name=self.font_name, text=self.save_dir, multiline=False)
         row1.add_widget(dir_in)
         card.add_widget(row1)
 
-        row2 = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=42)
-        row2.add_widget(self._lbl("同時処理数", color=TEXT_MUTED, size_hint_x=None, width=120, height=40))
+        row2 = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
+        row2.add_widget(self._lbl("同時処理数", color=TEXT_MUTED, size_hint_x=None, width=115, height=38))
         conc_sp = StyledSpinner(font_name=self.font_name, text=str(self.concurrent_limit), values=("1", "2", "3"), size_hint_x=None, width=100)
         row2.add_widget(conc_sp)
         card.add_widget(row2)
 
-        card.add_widget(self._lbl(f"DBファイル: {self.db.db_path}", color=TEXT_MUTED, height=26))
+        card.add_widget(self._lbl(f"DBファイル: {self.db.db_path}", color=TEXT_MUTED, height=24))
 
-        save_btn = StyledButton(text="設定を保存", font_name=self.font_name, bg_color=ACCENT_BLUE, border_color=ACCENT_BLUE, size_hint=(None, None), size=(130, 40))
+        save_btn = StyledButton(text="設定を保存", font_name=self.font_name, bg_color=ACCENT_BLUE, border_color=ACCENT_BLUE, size_hint=(None, None), size=(130, 38))
 
         def _save(_b):
             self.save_dir = dir_in.text.strip() or self.save_dir
@@ -1029,11 +1063,11 @@ class TubeStashApp(App):
         return card
 
     def _page_about(self) -> Widget:
-        card = CardBox(orientation="vertical", padding=16, spacing=10, size_hint_y=None, height=220)
-        card.add_widget(self._lbl("アプリ情報", color=TEXT_PRIMARY, bold=True, height=30))
-        card.add_widget(self._lbl("TubeStash v2.0 — メディア管理・取得ツール (Kivy Android)", color=TEXT_PRIMARY, height=26))
-        card.add_widget(self._lbl("ホーム / ダウンロード履歴 / キュー管理 / プリセット / 設定 対応", color=TEXT_MUTED, height=26))
-        card.add_widget(self._lbl(f"データ保存ディレクトリ: {self.data_dir}", color=TEXT_MUTED, height=42))
+        card = CardBox(orientation="vertical", padding=14, spacing=8, size_hint_y=None, height=200)
+        card.add_widget(self._lbl("アプリ情報", color=TEXT_PRIMARY, bold=True, height=28))
+        card.add_widget(self._lbl("TubeStash v2.0 — メディア管理・取得ツール (Kivy Android)", color=TEXT_PRIMARY, height=24))
+        card.add_widget(self._lbl("ホーム / ダウンロード履歴 / キュー管理 / プリセット / 設定 対応", color=TEXT_MUTED, height=24))
+        card.add_widget(self._lbl(f"データ保存ディレクトリ: {self.data_dir}", color=TEXT_MUTED, height=38))
         return card
 
 
