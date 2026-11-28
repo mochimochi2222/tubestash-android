@@ -1,10 +1,10 @@
-"""TubeStash v2.0 — メディア管理・取得ツール (Android Kivy UI 修正版)"""
+"""TubeStash — Android Kivy UI"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-import os
+import re
 import sqlite3
 import threading
 import time
@@ -17,7 +17,6 @@ from kivy.core.text import LabelBase
 from kivy.graphics import Color, Line, Rectangle
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
-from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.progressbar import ProgressBar
@@ -28,20 +27,27 @@ from kivy.uix.widget import Widget
 from kivy.utils import get_color_from_hex, platform
 
 
-BG_MAIN = get_color_from_hex("#0B111E")
-BG_SIDEBAR = get_color_from_hex("#070C16")
-BG_CARD = get_color_from_hex("#11192B")
-BG_INPUT = get_color_from_hex("#0E1525")
-BG_HOVER = get_color_from_hex("#18233B")
-BORDER_SUBTLE = get_color_from_hex("#1E293B")
-ACCENT_BLUE = get_color_from_hex("#1DA1F2")
-ACCENT_BLUE_DARK = get_color_from_hex("#1478B8")
-TEXT_PRIMARY = get_color_from_hex("#F1F5F9")
-TEXT_MUTED = get_color_from_hex("#94A3B8")
+# カラーパレット（添付デザインのブルー＆ライトカード基調）
+NAVY_SIDEBAR = get_color_from_hex("#1B3678")
+NAVY_SIDEBAR_ACTIVE = get_color_from_hex("#2B52A8")
+NAVY_SIDEBAR_HOVER = get_color_from_hex("#23438C")
+BG_CANVAS = get_color_from_hex("#DCE6F7")
+CARD_BG = get_color_from_hex("#F8FAFF")
+CARD_BORDER = get_color_from_hex("#C5D3EB")
+INPUT_BG = get_color_from_hex("#FFFFFF")
+BTN_SOFT = get_color_from_hex("#EBF1FC")
+ACCENT_BLUE = get_color_from_hex("#2563EB")
+ACCENT_BLUE_DARK = get_color_from_hex("#1D4ED8")
+TAG_BG = get_color_from_hex("#E2ECFF")
+THUMB_BG = get_color_from_hex("#A7C4F2")
+TEXT_DARK = get_color_from_hex("#0F172A")
+TEXT_SUB = get_color_from_hex("#475569")
+TEXT_WHITE = get_color_from_hex("#FFFFFF")
+TEXT_SIDEBAR_MUTED = get_color_from_hex("#CBD5E1")
 
 
 def resolve_jp_font() -> str | None:
-    """同梱フォントまたは端末上の日本語フォントを探索して返す。"""
+    """同梱または端末上の日本語フォントを登録して返す。"""
     base_dir = Path(__file__).resolve().parent
     candidates = [
         base_dir / "fonts" / "NotoSansJP-Regular.ttf",
@@ -66,14 +72,7 @@ def resolve_jp_font() -> str | None:
 
 
 def read_clipboard_text() -> str:
-    """Kivy Clipboard と Android ClipboardManager の両方からテキスト取得を試みる。"""
-    try:
-        txt = Clipboard.paste()
-        if txt and str(txt).strip():
-            return str(txt).strip()
-    except Exception:
-        pass
-
+    """Android ClipboardManager と Kivy Clipboard からテキストを取得する。"""
     if platform == "android":
         try:
             from android.runnable import run_on_ui_thread  # type: ignore
@@ -106,6 +105,13 @@ def read_clipboard_text() -> str:
         except Exception:
             pass
 
+    try:
+        txt = Clipboard.paste()
+        if txt and str(txt).strip():
+            return str(txt).strip()
+    except Exception:
+        pass
+
     return ""
 
 
@@ -121,16 +127,16 @@ def default_data_dir(app: App | None = None) -> Path:
     return Path.cwd() / "tubestash_data"
 
 
-class CardBox(BoxLayout):
-    """ダーク背景＋枠線のカードコンテナ。"""
+class PanelBox(BoxLayout):
+    """背景色と枠線を持つパネル。"""
 
-    def __init__(self, bg_color=BG_CARD, border_color=BORDER_SUBTLE, **kwargs):
+    def __init__(self, fill_color=CARD_BG, line_color=CARD_BORDER, line_w=1.0, **kwargs):
         super().__init__(**kwargs)
         with self.canvas.before:
-            self._c_bg = Color(*bg_color)
+            self._c_fill = Color(*fill_color)
             self._rect = Rectangle(pos=self.pos, size=self.size)
-            self._c_bd = Color(*border_color)
-            self._line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0)
+            self._c_line = Color(*line_color)
+            self._line = Line(rectangle=(self.x, self.y, self.width, self.height), width=line_w)
         self.bind(pos=self._sync, size=self._sync)
 
     def _sync(self, *_args):
@@ -139,47 +145,17 @@ class CardBox(BoxLayout):
         self._line.rectangle = (self.x, self.y, self.width, self.height)
 
 
-class PreviewBox(BoxLayout):
-    """メディア情報・プレビュー枠。"""
-
-    def __init__(self, font_name: str | None = None, **kwargs):
-        super().__init__(orientation="vertical", **kwargs)
-        self.info_label = Label(
-            text="プレビュー対象: 未選択",
-            color=TEXT_PRIMARY,
-            font_name=font_name,
-            halign="center",
-            valign="middle",
-        )
-        self.info_label.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        self.add_widget(self.info_label)
-
-        with self.canvas.before:
-            Color(*BG_INPUT)
-            self._bg = Rectangle(pos=self.pos, size=self.size)
-            Color(*BORDER_SUBTLE)
-            self._bd = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0)
-        self.bind(pos=self._sync, size=self._sync)
-
-    def _sync(self, *_args):
-        self._bg.pos = self.pos
-        self._bg.size = self.size
-        self._bd.rectangle = (self.x, self.y, self.width, self.height)
-
-    def set_preview(self, title: str):
-        self.info_label.text = f"プレビュー対象: {title}"
-
-
-class StyledButton(Button):
-    """ダークテーマ用ボタン。"""
+class ActionBtn(Button):
+    """はみ出し・重なりを防ぐボタン。"""
 
     def __init__(
         self,
         text: str,
         font_name: str | None = None,
-        bg_color=BG_INPUT,
-        text_color=TEXT_PRIMARY,
-        border_color=BORDER_SUBTLE,
+        fill_color=BTN_SOFT,
+        text_color=TEXT_DARK,
+        line_color=CARD_BORDER,
+        halign="center",
         **kwargs,
     ):
         super().__init__(
@@ -189,13 +165,18 @@ class StyledButton(Button):
             background_down="",
             background_color=(0, 0, 0, 0),
             color=text_color,
+            halign=halign,
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
             **kwargs,
         )
-        self._bg = bg_color
+        self._fill = fill_color
+        self._halign = halign
         with self.canvas.before:
-            self._c_bg = Color(*self._bg)
+            self._c_fill = Color(*self._fill)
             self._rect = Rectangle(pos=self.pos, size=self.size)
-            Color(*border_color)
+            self._c_line = Color(*line_color)
             self._line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.0)
         self.bind(pos=self._sync, size=self._sync, state=self._on_state)
 
@@ -203,16 +184,18 @@ class StyledButton(Button):
         self._rect.pos = self.pos
         self._rect.size = self.size
         self._line.rectangle = (self.x, self.y, self.width, self.height)
+        pad_x = 10 if self._halign == "left" else 4
+        self.text_size = (max(self.width - pad_x * 2, 8), max(self.height - 4, 8))
 
     def _on_state(self, _inst, state):
         if state == "down":
-            self._c_bg.rgba = ACCENT_BLUE_DARK if self._bg == ACCENT_BLUE else BG_HOVER
+            self._c_fill.rgba = ACCENT_BLUE_DARK if self._fill == ACCENT_BLUE else NAVY_SIDEBAR_HOVER
         else:
-            self._c_bg.rgba = self._bg
+            self._c_fill.rgba = self._fill
 
 
-class StyledInput(TextInput):
-    """Android標準ペーストにも対応した入力欄。"""
+class FieldInput(TextInput):
+    """入力フィールド。"""
 
     def __init__(self, font_name: str | None = None, **kwargs):
         super().__init__(
@@ -220,31 +203,33 @@ class StyledInput(TextInput):
             allow_copy=True,
             background_normal="",
             background_active="",
-            background_color=BG_INPUT,
-            foreground_color=TEXT_PRIMARY,
-            hint_text_color=TEXT_MUTED,
+            background_color=INPUT_BG,
+            foreground_color=TEXT_DARK,
+            hint_text_color=TEXT_SUB,
             cursor_color=ACCENT_BLUE,
-            padding=[10, 10, 10, 10],
+            padding=[10, 8, 10, 8],
             **kwargs,
         )
 
 
-class StyledSpinner(Spinner):
-    """ダークドロップダウン。"""
+class SelectBox(Spinner):
+    """ドロップダウン選択。"""
 
     def __init__(self, font_name: str | None = None, **kwargs):
         super().__init__(
             font_name=font_name,
             background_normal="",
             background_down="",
-            background_color=BG_INPUT,
-            color=TEXT_PRIMARY,
+            background_color=INPUT_BG,
+            color=TEXT_DARK,
+            shorten=True,
+            shorten_from="right",
             **kwargs,
         )
 
 
 class DatabaseManager:
-    """履歴・キュー・プリセット・設定のSQLite管理。"""
+    """履歴・設定のSQLite管理。"""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -259,43 +244,15 @@ class DatabaseManager:
             cur = conn.cursor()
             cur.execute(
                 """
-                CREATE TABLE IF NOT EXISTS queue_items (
+                CREATE TABLE IF NOT EXISTS history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
-                    source_url TEXT NOT NULL,
+                    ext TEXT NOT NULL,
+                    size_label TEXT NOT NULL,
+                    url TEXT NOT NULL,
                     mode TEXT NOT NULL,
-                    fmt TEXT NOT NULL,
                     quality TEXT NOT NULL,
-                    save_dir TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    progress REAL NOT NULL DEFAULT 0.0,
                     created_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS history_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    source_url TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    fmt TEXT NOT NULL,
-                    quality TEXT NOT NULL,
-                    save_dir TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    completed_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS presets (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE,
-                    mode TEXT NOT NULL,
-                    fmt TEXT NOT NULL,
-                    quality TEXT NOT NULL
                 )
                 """
             )
@@ -307,15 +264,19 @@ class DatabaseManager:
                 )
                 """
             )
-            for name, mode, fmt, qual in [
-                ("高画質MP4 (1080p)", "動画モード (Video)", "mp4", "1080p"),
-                ("標準MP4 (720p)", "動画モード (Video)", "mp4", "720p"),
-                ("高音質MP3 (320kbps)", "音声モード (Audio)", "mp3", "320kbps"),
-            ]:
-                cur.execute(
-                    "INSERT OR IGNORE INTO presets (name, mode, fmt, quality) VALUES (?, ?, ?, ?)",
-                    (name, mode, fmt, qual),
-                )
+            cur.execute("SELECT COUNT(*) FROM history")
+            if cur.fetchone()[0] == 0:
+                seed = [
+                    ("YOASOBI - 群青", "MP3", "3.6 MB", "https://example.com/gunjo", "音声のみ", "320 kbps"),
+                    ("星街すいせい - Stellar Stellar", "MP4", "48.7 MB", "https://example.com/stellar", "動画", "1080p"),
+                    ("Aimer - 残響散歌", "MP3", "4.2 MB", "https://example.com/zankyo", "音声のみ", "320 kbps"),
+                ]
+                now = datetime.now().strftime("%Y-%m-%d %H:%M")
+                for t, ext, sz, u, m, q in seed:
+                    cur.execute(
+                        "INSERT INTO history (title, ext, size_label, url, mode, quality, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (t, ext, sz, u, m, q, now),
+                    )
             conn.commit()
         finally:
             conn.close()
@@ -342,88 +303,28 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    def add_queue_item(self, title: str, url: str, mode: str, fmt: str, quality: str, save_dir: str) -> int:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    def add_history(self, title: str, ext: str, size_label: str, url: str, mode: str, quality: str) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
         conn = self._connect()
         try:
             cur = conn.cursor()
             cur.execute(
-                """
-                INSERT INTO queue_items (title, source_url, mode, fmt, quality, save_dir, status, progress, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, '待機中', 0.0, ?)
-                """,
-                (title, url, mode, fmt, quality, save_dir, now),
+                "INSERT INTO history (title, ext, size_label, url, mode, quality, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (title, ext.upper(), size_label, url, mode, quality, now),
             )
             conn.commit()
-            return int(cur.lastrowid)
         finally:
             conn.close()
 
-    def list_queue(self) -> list[dict[str, Any]]:
+    def recent_history(self, limit: int = 3) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
             cur = conn.cursor()
             cur.execute(
-                "SELECT id, title, source_url, mode, fmt, quality, save_dir, status, progress, created_at FROM queue_items ORDER BY id DESC"
-            )
-            cols = ["id", "title", "source_url", "mode", "fmt", "quality", "save_dir", "status", "progress", "created_at"]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
-        finally:
-            conn.close()
-
-    def update_queue_status(self, item_id: int, status: str, progress: float | None = None) -> None:
-        conn = self._connect()
-        try:
-            cur = conn.cursor()
-            if progress is None:
-                cur.execute("UPDATE queue_items SET status = ? WHERE id = ?", (status, item_id))
-            else:
-                cur.execute("UPDATE queue_items SET status = ?, progress = ? WHERE id = ?", (status, progress, item_id))
-            conn.commit()
-        finally:
-            conn.close()
-
-    def move_queue_to_history(self, item_id: int, final_status: str = "完了") -> None:
-        conn = self._connect()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT title, source_url, mode, fmt, quality, save_dir FROM queue_items WHERE id = ?",
-                (item_id,),
-            )
-            row = cur.fetchone()
-            if row:
-                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                cur.execute(
-                    """
-                    INSERT INTO history_items (title, source_url, mode, fmt, quality, save_dir, status, completed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (*row, final_status, now),
-                )
-                cur.execute("DELETE FROM queue_items WHERE id = ?", (item_id,))
-            conn.commit()
-        finally:
-            conn.close()
-
-    def clear_queue(self) -> None:
-        conn = self._connect()
-        try:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM queue_items")
-            conn.commit()
-        finally:
-            conn.close()
-
-    def list_history(self, limit: int = 50) -> list[dict[str, Any]]:
-        conn = self._connect()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT id, title, source_url, mode, fmt, quality, save_dir, status, completed_at FROM history_items ORDER BY id DESC LIMIT ?",
+                "SELECT id, title, ext, size_label, url, mode, quality, created_at FROM history ORDER BY id DESC LIMIT ?",
                 (limit,),
             )
-            cols = ["id", "title", "source_url", "mode", "fmt", "quality", "save_dir", "status", "completed_at"]
+            cols = ["id", "title", "ext", "size_label", "url", "mode", "quality", "created_at"]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
         finally:
             conn.close()
@@ -432,32 +333,7 @@ class DatabaseManager:
         conn = self._connect()
         try:
             cur = conn.cursor()
-            cur.execute("DELETE FROM history_items")
-            conn.commit()
-        finally:
-            conn.close()
-
-    def list_presets(self) -> list[dict[str, Any]]:
-        conn = self._connect()
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT id, name, mode, fmt, quality FROM presets ORDER BY id ASC")
-            cols = ["id", "name", "mode", "fmt", "quality"]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
-        finally:
-            conn.close()
-
-    def add_preset(self, name: str, mode: str, fmt: str, quality: str) -> None:
-        conn = self._connect()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO presets (name, mode, fmt, quality) VALUES (?, ?, ?, ?)
-                ON CONFLICT(name) DO UPDATE SET mode = excluded.mode, fmt = excluded.fmt, quality = excluded.quality
-                """,
-                (name, mode, fmt, quality),
-            )
+            cur.execute("DELETE FROM history")
             conn.commit()
         finally:
             conn.close()
@@ -466,39 +342,45 @@ class DatabaseManager:
 class TubeStashApp(App):
     NAV_ITEMS = [
         ("home", "ホーム"),
-        ("history", "ダウンロード履歴"),
-        ("queue", "キュー管理"),
-        ("presets", "プリセット"),
+        ("history", "履歴"),
         ("settings", "設定"),
-        ("about", "アプリ情報"),
+        ("about", "について"),
     ]
 
     def build(self):
-        self.title = "TubeStash v2.0 — メディア管理・取得ツール"
+        self.title = "TubeStash"
         self.font_name = resolve_jp_font()
 
         self.data_dir = default_data_dir(self)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        default_dl_dir = str(self.data_dir / "downloads")
-        Path(default_dl_dir).mkdir(parents=True, exist_ok=True)
+        dl_default = str(self.data_dir / "downloads")
+        Path(dl_default).mkdir(parents=True, exist_ok=True)
 
-        self.db = DatabaseManager(self.data_dir / "tubestash_v2.db")
-        self.save_dir = self.db.get_setting("save_dir", default_dl_dir)
-        self.concurrent_limit = int(self.db.get_setting("concurrent_limit", "1"))
+        self.db = DatabaseManager(self.data_dir / "tubestash.db")
+        self.save_dir = self.db.get_setting("save_dir", dl_default)
 
-        self._dl_thread: threading.Thread | None = None
-        self._pause_event = threading.Event()
-        self._pause_event.set()
-        self._cancel_flag = False
+        # 現在のメディア・ダウンロード状態
+        self._url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        self._media_title = "Rick Astley - Never Gonna Give You Up"
+        self._media_author = "Rick Astley"
+        self._media_views = "約 3.1億 回視聴"
+        self._media_tags = ["音楽", "公式", "4K"]
+        self._mode = "動画"
+        self._res = "1080p"
+        self._bitrate = "320 kbps"
+        self._fmt = "MP4"
+        self._filename = "Never Gonna Give You Up"
 
-        self._meta_title = "未読み込み"
-        self._meta_author = "-"
-        self._meta_duration = "-"
-        self._meta_res = "-"
+        self._progress = 78
+        self._size_text = "(約 12.3 MB / 15.8 MB)"
+        self._dl_state_text = "ダウンロード中..."
+        self._paused = False
+        self._running = False
+        self._stop_worker = False
 
-        root = BoxLayout(orientation="horizontal")
+        root = BoxLayout(orientation="horizontal", size_hint=(1, 1))
         with root.canvas.before:
-            Color(*BG_MAIN)
+            Color(*BG_CANVAS)
             self._root_bg = Rectangle(pos=root.pos, size=root.size)
         root.bind(
             pos=lambda _i, v: setattr(self._root_bg, "pos", v),
@@ -508,567 +390,537 @@ class TubeStashApp(App):
         self.sidebar = self._build_sidebar()
         root.add_widget(self.sidebar)
 
-        right_pane = BoxLayout(orientation="vertical")
-        self.content_container = BoxLayout(orientation="vertical", padding=[14, 12, 14, 6], spacing=8)
-        right_pane.add_widget(self.content_container)
+        self.main_area = BoxLayout(orientation="vertical", size_hint_x=1, padding=10, spacing=10)
+        root.add_widget(self.main_area)
 
-        self.bottom_bar = self._build_bottom_bar()
-        right_pane.add_widget(self.bottom_bar)
-
-        root.add_widget(right_pane)
-
-        self.nav_buttons: dict[str, Button] = {}
+        self.nav_buttons: dict[str, ActionBtn] = {}
         self.switch_page("home")
         return root
 
-    def _lbl(self, text: str, color=TEXT_PRIMARY, bold: bool = False, size_hint_y=None, height=26, halign="left", **kw):
+    def _lbl(
+        self,
+        text: str,
+        color=TEXT_DARK,
+        bold: bool = False,
+        size_hint_x=1,
+        size_hint_y=None,
+        height=24,
+        halign="left",
+        shorten: bool = True,
+        **kw,
+    ):
         lbl = Label(
             text=text,
             color=color,
             bold=bold,
             font_name=self.font_name,
+            size_hint_x=size_hint_x,
             size_hint_y=size_hint_y,
             height=height,
             halign=halign,
             valign="middle",
+            shorten=shorten,
+            shorten_from="right",
             **kw,
         )
-        lbl.bind(size=lambda inst, val: setattr(inst, "text_size", (val[0], None)))
+        lbl.bind(
+            size=lambda inst, val: setattr(
+                inst,
+                "text_size",
+                (max(val[0] - 4, 8), max(val[1] - 2, 8)),
+            )
+        )
         return lbl
 
     def _build_sidebar(self) -> BoxLayout:
-        sidebar = BoxLayout(orientation="vertical", size_hint_x=None, width=185, padding=[10, 14, 10, 14], spacing=6)
-        with sidebar.canvas.before:
-            Color(*BG_SIDEBAR)
-            self._sb_bg = Rectangle(pos=sidebar.pos, size=sidebar.size)
-        sidebar.bind(
-            pos=lambda _i, v: setattr(self._sb_bg, "pos", v),
-            size=lambda _i, v: setattr(self._sb_bg, "size", v),
+        sb = PanelBox(
+            orientation="vertical",
+            fill_color=NAVY_SIDEBAR,
+            line_color=NAVY_SIDEBAR,
+            size_hint_x=None,
+            width=152,
+            padding=[10, 14, 10, 10],
+            spacing=8,
         )
 
-        sidebar.add_widget(self._lbl("TubeStash", color=TEXT_PRIMARY, bold=True, height=28))
-        sidebar.add_widget(self._lbl("Version 2.0 / Mobile Kivy", color=TEXT_MUTED, height=20))
-        sidebar.add_widget(Widget(size_hint_y=None, height=8))
+        # ブランドヘッダー
+        brand_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=38)
+        badge = PanelBox(fill_color=ACCENT_BLUE, line_color=ACCENT_BLUE, size_hint=(None, None), size=(34, 34))
+        badge.add_widget(self._lbl("▶", color=TEXT_WHITE, bold=True, size_hint_x=1, size_hint_y=1, halign="center"))
+        brand_row.add_widget(badge)
+        brand_row.add_widget(self._lbl("TubeStash", color=TEXT_WHITE, bold=True, height=34))
+        sb.add_widget(brand_row)
 
-        self.nav_list_box = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None)
-        self.nav_list_box.bind(minimum_height=self.nav_list_box.setter("height"))
-        sidebar.add_widget(self.nav_list_box)
-        sidebar.add_widget(Widget())
-        return sidebar
+        self.nav_box = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None)
+        self.nav_box.bind(minimum_height=self.nav_box.setter("height"))
+        sb.add_widget(self.nav_box)
 
-    def _rebuild_sidebar_buttons(self, active_key: str = "home") -> None:
-        self.nav_list_box.clear_widgets()
+        sb.add_widget(Widget(size_hint_y=1))
+
+        # 左下マスコット風バッジ
+        mascot = PanelBox(
+            orientation="vertical",
+            fill_color=NAVY_SIDEBAR_ACTIVE,
+            line_color=NAVY_SIDEBAR_HOVER,
+            size_hint_y=None,
+            height=68,
+            padding=6,
+        )
+        mascot.add_widget(self._lbl("(=^・ω・^=)", color=TEXT_WHITE, bold=True, size_hint_y=1, halign="center"))
+        mascot.add_widget(self._lbl("Stash Ready", color=TEXT_SIDEBAR_MUTED, height=18, halign="center"))
+        sb.add_widget(mascot)
+
+        return sb
+
+    def _refresh_nav_buttons(self, active: str) -> None:
+        self.nav_box.clear_widgets()
         self.nav_buttons.clear()
         for key, label in self.NAV_ITEMS:
-            is_active = key == active_key
-            btn = StyledButton(
+            is_act = key == active
+            btn = ActionBtn(
                 text=f"  {label}",
                 font_name=self.font_name,
-                bg_color=ACCENT_BLUE if is_active else BG_SIDEBAR,
-                text_color=TEXT_PRIMARY if is_active else TEXT_MUTED,
-                border_color=ACCENT_BLUE if is_active else BG_SIDEBAR,
-                size_hint_y=None,
-                height=40,
+                fill_color=NAVY_SIDEBAR_ACTIVE if is_act else NAVY_SIDEBAR,
+                text_color=TEXT_WHITE if is_act else TEXT_SIDEBAR_MUTED,
+                line_color=NAVY_SIDEBAR_ACTIVE if is_act else NAVY_SIDEBAR,
                 halign="left",
+                size_hint_y=None,
+                height=38,
             )
-            btn.bind(size=lambda inst, val: setattr(inst, "text_size", (max(val[0] - 12, 10), None)))
-            btn.bind(on_press=lambda _inst, k=key: self.switch_page(k))
+            btn.bind(on_press=lambda _b, k=key: self.switch_page(k))
             self.nav_buttons[key] = btn
-            self.nav_list_box.add_widget(btn)
+            self.nav_box.add_widget(btn)
 
-    def _build_bottom_bar(self) -> BoxLayout:
-        bar = BoxLayout(orientation="vertical", size_hint_y=None, height=76, padding=[14, 4, 14, 8], spacing=6)
-        with bar.canvas.before:
-            Color(*BG_MAIN)
-            self._bb_bg = Rectangle(pos=bar.pos, size=bar.size)
-        bar.bind(
-            pos=lambda _i, v: setattr(self._bb_bg, "pos", v),
-            size=lambda _i, v: setattr(self._bb_bg, "size", v),
-        )
+    def switch_page(self, page: str) -> None:
+        self._refresh_nav_buttons(page)
+        self.main_area.clear_widgets()
+        if page == "home":
+            self.main_area.add_widget(self._build_home_view())
+        elif page == "history":
+            self.main_area.add_widget(self._build_history_view())
+        elif page == "settings":
+            self.main_area.add_widget(self._build_settings_view())
+        else:
+            self.main_area.add_widget(self._build_about_view())
 
-        top_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
-        self.bottom_status_lbl = self._lbl("待機中", color=TEXT_MUTED, height=36)
-        top_row.add_widget(self.bottom_status_lbl)
+    def _build_home_view(self) -> BoxLayout:
+        layout = BoxLayout(orientation="horizontal", spacing=10, size_hint=(1, 1))
 
-        self.start_btn = StyledButton(
-            text="ダウンロード開始",
+        # 左〜中央メインカラム（約68%）
+        center_col = BoxLayout(orientation="vertical", spacing=10, size_hint_x=0.68)
+
+        # 1. URL入力カード
+        url_card = PanelBox(orientation="vertical", padding=10, spacing=6, size_hint_y=None, height=84)
+        top_lbl_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=20)
+        top_lbl_row.add_widget(self._lbl("URLを入力してください", color=TEXT_DARK, bold=True, height=20))
+        self.paste_status_lbl = self._lbl("", color=ACCENT_BLUE, height=20, halign="right")
+        top_lbl_row.add_widget(self.paste_status_lbl)
+        url_card.add_widget(top_lbl_row)
+
+        url_row = BoxLayout(orientation="horizontal", spacing=6, size_hint_y=None, height=36)
+        self.url_input = FieldInput(
             font_name=self.font_name,
-            bg_color=ACCENT_BLUE,
-            border_color=ACCENT_BLUE,
-            size_hint=(None, None),
-            size=(145, 38),
-        )
-        self.start_btn.bind(on_press=self._on_start_download)
-
-        self.pause_btn = StyledButton(
-            text="一時停止",
-            font_name=self.font_name,
-            bg_color=BG_INPUT,
-            size_hint=(None, None),
-            size=(100, 38),
-        )
-        self.pause_btn.bind(on_press=self._on_pause_download)
-
-        self.cancel_btn = StyledButton(
-            text="キャンセル",
-            font_name=self.font_name,
-            bg_color=BG_INPUT,
-            size_hint=(None, None),
-            size=(100, 38),
-        )
-        self.cancel_btn.bind(on_press=self._on_cancel_download)
-
-        top_row.add_widget(self.start_btn)
-        top_row.add_widget(self.pause_btn)
-        top_row.add_widget(self.cancel_btn)
-        bar.add_widget(top_row)
-
-        self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=12)
-        bar.add_widget(self.progress_bar)
-        return bar
-
-    def switch_page(self, page_key: str) -> None:
-        self._rebuild_sidebar_buttons(page_key)
-        self.content_container.clear_widgets()
-
-        builders = {
-            "home": self._page_home,
-            "history": self._page_history,
-            "queue": self._page_queue,
-            "presets": self._page_presets,
-            "settings": self._page_settings,
-            "about": self._page_about,
-        }
-        builder = builders.get(page_key, self._page_home)
-        self.content_container.add_widget(builder())
-
-    def _show_popup(self, title: str, message: str) -> None:
-        body = BoxLayout(orientation="vertical", padding=14, spacing=10)
-        body.add_widget(self._lbl(message, color=TEXT_PRIMARY, height=70))
-        ok_btn = StyledButton(
-            text="閉じる",
-            font_name=self.font_name,
-            bg_color=ACCENT_BLUE,
-            border_color=ACCENT_BLUE,
-            size_hint_y=None,
-            height=40,
-        )
-        pop = Popup(
-            title=title,
-            title_font=self.font_name or "Roboto",
-            content=body,
-            size_hint=(0.75, 0.42),
-            background_color=BG_CARD,
-        )
-        ok_btn.bind(on_press=pop.dismiss)
-        body.add_widget(ok_btn)
-        pop.open()
-
-    def _page_home(self) -> Widget:
-        scroll = ScrollView(do_scroll_x=False)
-        wrap = BoxLayout(orientation="vertical", spacing=10, size_hint_y=None, padding=[0, 0, 0, 12])
-        wrap.bind(minimum_height=wrap.setter("height"))
-
-        top_card = CardBox(orientation="vertical", padding=12, spacing=8, size_hint_y=None, height=126)
-        top_card.add_widget(self._lbl("URL / ローカルメディア読み込み", color=TEXT_PRIMARY, bold=True, height=24))
-
-        url_row = BoxLayout(orientation="horizontal", spacing=6, size_hint_y=None, height=42)
-        self.url_input = StyledInput(
-            font_name=self.font_name,
-            hint_text="長押しで貼り付け または URLを入力...",
+            text=self._url,
+            hint_text="https://...",
             multiline=False,
+            size_hint_x=1,
         )
-        paste_btn = StyledButton(text="貼り付け", font_name=self.font_name, size_hint_x=None, width=82)
-        paste_btn.bind(on_press=self._on_paste_url)
+        paste_btn = ActionBtn(text="貼り付け", font_name=self.font_name, size_hint_x=None, width=68)
+        paste_btn.bind(on_press=self._on_paste)
 
-        sample_btn = StyledButton(text="サンプル", font_name=self.font_name, size_hint_x=None, width=82)
-        sample_btn.bind(on_press=self._on_insert_sample_url)
-
-        load_btn = StyledButton(
-            text="情報を読み込む",
+        load_btn = ActionBtn(
+            text="↓ 読み込む",
             font_name=self.font_name,
-            bg_color=ACCENT_BLUE,
-            border_color=ACCENT_BLUE,
+            fill_color=BTN_SOFT,
+            text_color=TEXT_DARK,
             size_hint_x=None,
-            width=120,
+            width=92,
         )
-        load_btn.bind(on_press=self._on_load_metadata)
+        load_btn.bind(on_press=self._on_load_url)
 
         url_row.add_widget(self.url_input)
         url_row.add_widget(paste_btn)
-        url_row.add_widget(sample_btn)
         url_row.add_widget(load_btn)
-        top_card.add_widget(url_row)
+        url_card.add_widget(url_row)
+        center_col.add_widget(url_card)
 
-        self.home_status_lbl = self._lbl("URLを入力または貼り付けて「情報を読み込む」を押してください。", color=TEXT_MUTED, height=22)
-        top_card.add_widget(self.home_status_lbl)
-        wrap.add_widget(top_card)
+        # 2. メディア情報カード（サムネ＋タイトル・投稿者・再生数・タグ）
+        media_card = PanelBox(orientation="horizontal", padding=10, spacing=12, size_hint_y=None, height=122)
+        thumb = PanelBox(fill_color=THUMB_BG, line_color=CARD_BORDER, size_hint=(None, 1), width=164)
+        thumb.add_widget(self._lbl("▶", color=TEXT_WHITE, bold=True, size_hint_x=1, size_hint_y=1, halign="center"))
+        media_card.add_widget(thumb)
 
-        cols = BoxLayout(orientation="horizontal", spacing=10, size_hint_y=None, height=330)
+        meta_col = BoxLayout(orientation="vertical", spacing=4, size_hint_x=1)
+        self.title_lbl = self._lbl(self._media_title, color=TEXT_DARK, bold=True, height=26)
+        sub_row = BoxLayout(orientation="horizontal", spacing=12, size_hint_y=None, height=22)
+        self.author_lbl = self._lbl(f"👤 {self._media_author}", color=TEXT_SUB, size_hint_x=None, width=130, height=22)
+        self.views_lbl = self._lbl(f"◎ {self._media_views}", color=TEXT_SUB, size_hint_x=1, height=22)
+        sub_row.add_widget(self.author_lbl)
+        sub_row.add_widget(self.views_lbl)
 
-        left_card = CardBox(orientation="vertical", padding=12, spacing=6, size_hint_x=0.45)
-        left_card.add_widget(self._lbl("メディア情報・プレビュー", color=TEXT_PRIMARY, bold=True, height=24))
-        self.preview_box = PreviewBox(font_name=self.font_name, size_hint_y=None, height=120)
-        self.preview_box.set_preview(self._meta_title)
-        left_card.add_widget(self.preview_box)
+        tag_row = BoxLayout(orientation="horizontal", spacing=6, size_hint_y=None, height=24)
+        for tg in self._media_tags:
+            tb = PanelBox(fill_color=TAG_BG, line_color=CARD_BORDER, size_hint=(None, None), size=(48, 22))
+            tb.add_widget(self._lbl(tg, color=ACCENT_BLUE, bold=True, size_hint_x=1, size_hint_y=1, halign="center"))
+            tag_row.add_widget(tb)
+        tag_row.add_widget(Widget(size_hint_x=1))
 
-        self.meta_title_lbl = self._lbl(f"タイトル: {self._meta_title}", color=TEXT_MUTED, height=22)
-        self.meta_author_lbl = self._lbl(f"投稿者 / 取得元: {self._meta_author}", color=TEXT_MUTED, height=22)
-        self.meta_dur_lbl = self._lbl(f"再生時間: {self._meta_duration}", color=TEXT_MUTED, height=22)
-        self.meta_res_lbl = self._lbl(f"解像度・情報: {self._meta_res}", color=TEXT_MUTED, height=22)
-        left_card.add_widget(self.meta_title_lbl)
-        left_card.add_widget(self.meta_author_lbl)
-        left_card.add_widget(self.meta_dur_lbl)
-        left_card.add_widget(self.meta_res_lbl)
-        cols.add_widget(left_card)
+        meta_col.add_widget(self.title_lbl)
+        meta_col.add_widget(sub_row)
+        meta_col.add_widget(tag_row)
+        media_card.add_widget(meta_col)
+        center_col.add_widget(media_card)
 
-        right_card = CardBox(orientation="vertical", padding=12, spacing=7, size_hint_x=0.55)
-        right_card.add_widget(self._lbl("出力・保存設定", color=TEXT_PRIMARY, bold=True, height=24))
+        # 3. モード＆画質・音質カード（画面残りを広げる）
+        opt_card = PanelBox(orientation="horizontal", padding=10, spacing=10, size_hint_y=1)
 
-        def add_form_row(label_text: str, widget: Widget, row_h: int = 36):
-            row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=row_h)
-            lbl = self._lbl(label_text, color=TEXT_MUTED, size_hint_x=None, width=108, height=row_h)
-            row.add_widget(lbl)
-            row.add_widget(widget)
-            right_card.add_widget(row)
-
-        self.mode_spinner = StyledSpinner(
+        mode_box = BoxLayout(orientation="vertical", spacing=8, size_hint_x=0.44)
+        mode_box.add_widget(self._lbl("↓ ダウンロードモード", color=TEXT_DARK, bold=True, height=22))
+        mode_btns = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
+        self.btn_video = ActionBtn(
+            text="▷ 動画",
             font_name=self.font_name,
-            text="動画モード (Video)",
-            values=("動画モード (Video)", "音声モード (Audio)"),
+            fill_color=ACCENT_BLUE if self._mode == "動画" else BTN_SOFT,
+            text_color=TEXT_WHITE if self._mode == "動画" else TEXT_DARK,
         )
-        self.mode_spinner.bind(text=self._on_mode_changed)
-        add_form_row("取得モード", self.mode_spinner)
-
-        self.fmt_spinner = StyledSpinner(
+        self.btn_audio = ActionBtn(
+            text="♪ 音声のみ",
             font_name=self.font_name,
-            text="mp4",
-            values=("mp4", "mkv", "webm"),
+            fill_color=ACCENT_BLUE if self._mode == "音声のみ" else BTN_SOFT,
+            text_color=TEXT_WHITE if self._mode == "音声のみ" else TEXT_DARK,
         )
-        add_form_row("フォーマット", self.fmt_spinner)
+        self.btn_video.bind(on_press=lambda _b: self._set_mode("動画"))
+        self.btn_audio.bind(on_press=lambda _b: self._set_mode("音声のみ"))
+        mode_btns.add_widget(self.btn_video)
+        mode_btns.add_widget(self.btn_audio)
+        mode_box.add_widget(mode_btns)
+        mode_box.add_widget(Widget(size_hint_y=1))
+        opt_card.add_widget(mode_box)
 
-        self.quality_spinner = StyledSpinner(
+        qual_box = BoxLayout(orientation="vertical", spacing=6, size_hint_x=0.56)
+        qual_box.add_widget(self._lbl("▣ 画質・音質の設定", color=TEXT_DARK, bold=True, height=22))
+        qual_box.add_widget(self._lbl("解像度", color=TEXT_SUB, height=18))
+
+        res_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=34)
+        self.res_spinner = SelectBox(
             font_name=self.font_name,
-            text="1080p",
+            text=self._res,
             values=("1080p", "720p", "480p", "360p"),
         )
-        add_form_row("品質 / ビットレート", self.quality_spinner)
+        self.res_spinner.bind(text=lambda _s, v: setattr(self, "_res", v))
 
-        self.filename_input = StyledInput(font_name=self.font_name, text="", hint_text="自動または任意の名前", multiline=False)
-        add_form_row("ファイル名", self.filename_input)
+        self.bitrate_spinner = SelectBox(
+            font_name=self.font_name,
+            text=self._bitrate,
+            values=("320 kbps", "192 kbps", "128 kbps"),
+        )
+        self.bitrate_spinner.bind(text=lambda _s, v: setattr(self, "_bitrate", v))
+        res_row.add_widget(self.res_spinner)
+        res_row.add_widget(self.bitrate_spinner)
+        qual_box.add_widget(res_row)
 
-        dir_row = BoxLayout(orientation="horizontal", spacing=6)
-        self.savedir_input = StyledInput(font_name=self.font_name, text=self.save_dir, multiline=False)
-        browse_btn = StyledButton(text="参照", font_name=self.font_name, size_hint_x=None, width=60)
-        browse_btn.bind(on_press=self._on_browse_savedir)
-        dir_row.add_widget(self.savedir_input)
-        dir_row.add_widget(browse_btn)
-        add_form_row("保存先フォルダ", dir_row)
+        qual_box.add_widget(self._lbl("フォーマット", color=TEXT_SUB, height=18))
+        self.fmt_spinner = SelectBox(
+            font_name=self.font_name,
+            text=self._fmt,
+            values=("MP4", "MKV", "WEBM", "MP3"),
+            size_hint_y=None,
+            height=34,
+        )
+        self.fmt_spinner.bind(text=self._on_fmt_change)
+        qual_box.add_widget(self.fmt_spinner)
+        qual_box.add_widget(Widget(size_hint_y=1))
+        opt_card.add_widget(qual_box)
 
-        add_q_btn = StyledButton(text="キューに追加", font_name=self.font_name, bg_color=BG_INPUT, size_hint_y=None, height=38)
-        add_q_btn.bind(on_press=self._on_add_to_queue)
-        right_card.add_widget(add_q_btn)
+        center_col.add_widget(opt_card)
 
-        cols.add_widget(right_card)
-        wrap.add_widget(cols)
+        # 4. ファイル名カード
+        file_card = PanelBox(orientation="vertical", padding=10, spacing=6, size_hint_y=None, height=80)
+        file_card.add_widget(self._lbl("✎ ファイル名", color=TEXT_DARK, bold=True, height=20))
+        f_row = BoxLayout(orientation="horizontal", spacing=6, size_hint_y=None, height=36)
+        self.file_input = FieldInput(font_name=self.font_name, text=self._filename, multiline=False, size_hint_x=1)
+        self.ext_lbl = self._lbl(f".{self._fmt.lower()}", color=TEXT_SUB, size_hint_x=None, width=44, height=34, halign="center")
+        fmt_btn = ActionBtn(text="↻ 自動整形", font_name=self.font_name, size_hint_x=None, width=96)
+        fmt_btn.bind(on_press=self._on_auto_format_name)
 
-        scroll.add_widget(wrap)
-        return scroll
+        f_row.add_widget(self.file_input)
+        f_row.add_widget(self.ext_lbl)
+        f_row.add_widget(fmt_btn)
+        file_card.add_widget(f_row)
+        center_col.add_widget(file_card)
 
-    def _on_mode_changed(self, _spinner, mode_text: str) -> None:
-        if "音声" in mode_text:
-            self.fmt_spinner.values = ("mp3", "m4a", "wav", "ogg")
-            self.fmt_spinner.text = "mp3"
-            self.quality_spinner.values = ("320kbps", "192kbps", "128kbps")
-            self.quality_spinner.text = "320kbps"
+        layout.add_widget(center_col)
+
+        # 右カラム（約32%）：ダウンロード進捗 ＋ 最近の履歴
+        right_col = BoxLayout(orientation="vertical", spacing=10, size_hint_x=0.32)
+
+        prog_card = PanelBox(orientation="vertical", padding=10, spacing=8, size_hint_y=None, height=176)
+        prog_card.add_widget(self._lbl("✎ ダウンロード進捗", color=TEXT_DARK, bold=True, height=22))
+
+        pct_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=28)
+        self.pct_lbl = self._lbl(f"{self._progress}%", color=ACCENT_BLUE, bold=True, size_hint_x=None, width=64, height=28)
+        self.size_lbl = self._lbl(self._size_text, color=TEXT_SUB, size_hint_x=1, height=28, halign="right")
+        pct_row.add_widget(self.pct_lbl)
+        pct_row.add_widget(self.size_lbl)
+        prog_card.add_widget(pct_row)
+
+        self.prog_bar = ProgressBar(max=100, value=self._progress, size_hint_y=None, height=12)
+        prog_card.add_widget(self.prog_bar)
+
+        self.state_lbl = self._lbl(f"↻ {self._dl_state_text}", color=TEXT_SUB, height=20)
+        prog_card.add_widget(self.state_lbl)
+
+        ctl_row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=38)
+        self.pause_btn = ActionBtn(text="❚❚ 一時停止", font_name=self.font_name)
+        self.pause_btn.bind(on_press=self._on_pause)
+        cancel_btn = ActionBtn(text="✕ キャンセル", font_name=self.font_name)
+        cancel_btn.bind(on_press=self._on_cancel)
+        ctl_row.add_widget(self.pause_btn)
+        ctl_row.add_widget(cancel_btn)
+        prog_card.add_widget(ctl_row)
+
+        right_col.add_widget(prog_card)
+
+        # 最近の履歴カード（残りの高さすべて）
+        hist_card = PanelBox(orientation="vertical", padding=10, spacing=8, size_hint_y=1)
+        h_head = BoxLayout(orientation="horizontal", size_hint_y=None, height=24)
+        h_head.add_widget(self._lbl("◷ 最近の履歴", color=TEXT_DARK, bold=True, height=22))
+        more_btn = ActionBtn(
+            text="すべて見る >",
+            font_name=self.font_name,
+            fill_color=CARD_BG,
+            line_color=CARD_BG,
+            text_color=TEXT_SUB,
+            size_hint_x=None,
+            width=88,
+            height=22,
+        )
+        more_btn.bind(on_press=lambda _b: self.switch_page("history"))
+        h_head.add_widget(more_btn)
+        hist_card.add_widget(h_head)
+
+        self.recent_list_box = BoxLayout(orientation="vertical", spacing=6, size_hint_y=1)
+        hist_card.add_widget(self.recent_list_box)
+        self._reload_recent_history()
+
+        right_col.add_widget(hist_card)
+        layout.add_widget(right_col)
+
+        return layout
+
+    def _reload_recent_history(self) -> None:
+        if not hasattr(self, "recent_list_box"):
+            return
+        self.recent_list_box.clear_widgets()
+        rows = self.db.recent_history(limit=3)
+        for r in rows:
+            item = PanelBox(orientation="horizontal", padding=6, spacing=8, size_hint_y=None, height=52)
+            art = PanelBox(fill_color=THUMB_BG, line_color=CARD_BORDER, size_hint=(None, None), size=(40, 40))
+            art.add_widget(self._lbl(r["ext"][:3], color=TEXT_WHITE, bold=True, size_hint_x=1, size_hint_y=1, halign="center"))
+            item.add_widget(art)
+
+            txt_col = BoxLayout(orientation="vertical", spacing=2, size_hint_x=1)
+            txt_col.add_widget(self._lbl(r["title"], color=TEXT_DARK, bold=True, height=20))
+            txt_col.add_widget(self._lbl(f"{r['ext']} • {r['size_label']}", color=TEXT_SUB, height=18))
+            item.add_widget(txt_col)
+
+            re_btn = ActionBtn(text="↓", font_name=self.font_name, size_hint=(None, None), size=(28, 28))
+            re_btn.bind(on_press=lambda _b, rec=r: self._quick_re_download(rec))
+            item.add_widget(re_btn)
+            self.recent_list_box.add_widget(item)
+        self.recent_list_box.add_widget(Widget(size_hint_y=1))
+
+    def _quick_re_download(self, rec: dict[str, Any]) -> None:
+        self._url = rec["url"]
+        self._media_title = rec["title"]
+        self._filename = rec["title"]
+        self._fmt = rec["ext"]
+        self.url_input.text = self._url
+        self.title_lbl.text = self._media_title
+        self.file_input.text = self._filename
+        self.ext_lbl.text = f".{self._fmt.lower()}"
+        self._start_download_worker()
+
+    def _set_mode(self, mode: str) -> None:
+        self._mode = mode
+        if mode == "音声のみ":
+            self._fmt = "MP3"
         else:
-            self.fmt_spinner.values = ("mp4", "mkv", "webm")
-            self.fmt_spinner.text = "mp4"
-            self.quality_spinner.values = ("1080p", "720p", "480p", "360p")
-            self.quality_spinner.text = "1080p"
+            self._fmt = "MP4"
+        self.switch_page("home")
 
-    def _on_paste_url(self, _btn) -> None:
-        clip = read_clipboard_text()
-        if clip:
-            self.url_input.text = clip
+    def _on_fmt_change(self, _sp, val: str) -> None:
+        self._fmt = val
+        if hasattr(self, "ext_lbl"):
+            self.ext_lbl.text = f".{val.lower()}"
+
+    def _on_paste(self, _btn) -> None:
+        txt = read_clipboard_text()
+        if txt:
+            self._url = txt
+            self.url_input.text = txt
             self.url_input.focus = True
-            self.home_status_lbl.text = "クリップボードから貼り付けました。"
+            self.paste_status_lbl.text = "貼り付け完了"
         else:
             self.url_input.focus = True
-            self.home_status_lbl.text = "貼り付けできませんでした。入力欄を長押しして「貼り付け」を押してください。"
+            self.paste_status_lbl.text = "長押しでも貼り付け可"
 
-    def _on_insert_sample_url(self, _btn) -> None:
-        self.url_input.text = "https://example.com/sample_video.mp4"
-        self.home_status_lbl.text = "サンプルURLを入力しました。"
-
-    def _on_browse_savedir(self, _btn) -> None:
-        self._show_popup("保存先フォルダ", f"現在の保存先:\n{self.savedir_input.text}\n\n必要に応じて直接パスを編集できます。")
-
-    def _on_load_metadata(self, _btn) -> None:
+    def _on_load_url(self, _btn) -> None:
         raw = (self.url_input.text or "").strip()
         if not raw:
-            self.home_status_lbl.text = "URLまたはローカルファイルパスを入力してください。"
+            self.paste_status_lbl.text = "URLを入力してください"
             return
+        self._url = raw
+        slug = Path(raw.split("?")[0].rstrip("/")).name or "media_item"
+        if len(slug) > 34:
+            slug = slug[:34]
+        self._media_title = slug
+        self._media_author = raw.split("/")[2] if "://" in raw else "Media"
+        self._media_views = "取得準備完了"
+        self._filename = Path(slug).stem or slug
+        self.title_lbl.text = self._media_title
+        self.author_lbl.text = f"👤 {self._media_author}"
+        self.views_lbl.text = f"◎ {self._media_views}"
+        self.file_input.text = self._filename
+        self.paste_status_lbl.text = "読み込み完了"
+        self._start_download_worker()
 
-        cleaned_name = Path(raw.split("?")[0].rstrip("/")).name or "media_item"
-        if len(cleaned_name) > 36:
-            cleaned_name = cleaned_name[:36]
+    def _on_auto_format_name(self, _btn) -> None:
+        raw = (self.file_input.text or self._media_title).strip()
+        cleaned = re.sub(r'[\\/:*?"<>|]+', " ", raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip() or "media_file"
+        self._filename = cleaned
+        self.file_input.text = cleaned
+        self.paste_status_lbl.text = "ファイル名整形済"
 
-        self._meta_title = cleaned_name
-        self._meta_author = "local" if os.path.exists(raw) else (raw.split("/")[2] if "://" in raw else "stream")
-        self._meta_duration = "ストリーミング / 変換対象"
-        self._meta_res = "1080p / 720p / 480p"
-
-        self.preview_box.set_preview(self._meta_title)
-        self.meta_title_lbl.text = f"タイトル: {self._meta_title}"
-        self.meta_author_lbl.text = f"投稿者 / 取得元: {self._meta_author}"
-        self.meta_dur_lbl.text = f"再生時間: {self._meta_duration}"
-        self.meta_res_lbl.text = f"解像度・情報: {self._meta_res}"
-        if not self.filename_input.text.strip():
-            self.filename_input.text = Path(cleaned_name).stem or cleaned_name
-        self.home_status_lbl.text = "メタデータの読み込みが完了しました。"
-
-    def _on_add_to_queue(self, _btn) -> None:
-        url = (self.url_input.text or "").strip()
-        if not url:
-            self.home_status_lbl.text = "先にURLまたはパスを入力してください。"
+    def _on_pause(self, _btn) -> None:
+        if not self._running:
+            self._start_download_worker()
             return
+        self._paused = not self._paused
+        if self._paused:
+            self._dl_state_text = "一時停止中"
+            self.pause_btn.text = "▶ 再開"
+            self.state_lbl.text = f"❚❚ {self._dl_state_text}"
+        else:
+            self._dl_state_text = "ダウンロード中..."
+            self.pause_btn.text = "❚❚ 一時停止"
+            self.state_lbl.text = f"↻ {self._dl_state_text}"
 
-        title = (self.filename_input.text or "").strip() or (self._meta_title if self._meta_title != "未読み込み" else "media_item")
-        mode = self.mode_spinner.text
-        fmt = self.fmt_spinner.text
-        quality = self.quality_spinner.text
-        save_dir = (self.savedir_input.text or "").strip() or self.save_dir
-        self.save_dir = save_dir
-        self.db.set_setting("save_dir", save_dir)
+    def _on_cancel(self, _btn) -> None:
+        self._stop_worker = True
+        self._running = False
+        self._paused = False
+        self._progress = 0
+        self._size_text = "(約 0.0 MB / 15.8 MB)"
+        self._dl_state_text = "キャンセルされました"
+        self.pct_lbl.text = "0%"
+        self.size_lbl.text = self._size_text
+        self.prog_bar.value = 0
+        self.state_lbl.text = f"✕ {self._dl_state_text}"
+        self.pause_btn.text = "❚❚ 一時停止"
 
-        item_id = self.db.add_queue_item(title, url, mode, fmt, quality, save_dir)
-        self.home_status_lbl.text = f"キューに追加しました (#{item_id}): {title}.{fmt}"
-        self.bottom_status_lbl.text = f"キュー待機中: {title}.{fmt}"
-
-    def _on_start_download(self, _btn) -> None:
-        if self._dl_thread and self._dl_thread.is_alive():
-            self._pause_event.set()
-            self._cancel_flag = False
-            self.bottom_status_lbl.text = "ダウンロード再開中..."
+    def _start_download_worker(self) -> None:
+        if self._running:
             return
+        self._running = True
+        self._stop_worker = False
+        self._paused = False
+        self._progress = 0
+        self.pause_btn.text = "❚❚ 一時停止"
 
-        queue = self.db.list_queue()
-        if not queue:
-            url = getattr(self, "url_input", None).text.strip() if hasattr(self, "url_input") else ""
-            if url:
-                title = self.filename_input.text.strip() or "media_item"
-                self.db.add_queue_item(title, url, self.mode_spinner.text, self.fmt_spinner.text, self.quality_spinner.text, self.save_dir)
-                queue = self.db.list_queue()
-            else:
-                self.bottom_status_lbl.text = "キューが空です。ホームから追加してください。"
-                return
-
-        self._cancel_flag = False
-        self._pause_event.set()
-        self._dl_thread = threading.Thread(target=self._download_worker, daemon=True)
-        self._dl_thread.start()
-
-    def _on_pause_download(self, _btn) -> None:
-        if self._dl_thread and self._dl_thread.is_alive():
-            if self._pause_event.is_set():
-                self._pause_event.clear()
-                Clock.schedule_once(lambda _dt: setattr(self.bottom_status_lbl, "text", "一時停止中"), 0)
-            else:
-                self._pause_event.set()
-                Clock.schedule_once(lambda _dt: setattr(self.bottom_status_lbl, "text", "ダウンロード再開中..."), 0)
-
-    def _on_cancel_download(self, _btn) -> None:
-        self._cancel_flag = True
-        self._pause_event.set()
-        Clock.schedule_once(
-            lambda _dt: (
-                setattr(self.bottom_status_lbl, "text", "キャンセルされました"),
-                setattr(self.progress_bar, "value", 0),
-            ),
-            0,
-        )
-
-    def _download_worker(self) -> None:
-        items = list(reversed(self.db.list_queue()))
-        for item in items:
-            if self._cancel_flag:
-                break
-            item_id = item["id"]
-            title = f"{item['title']}.{item['fmt']}"
-            self.db.update_queue_status(item_id, "処理中", 0.0)
-
-            for pct in range(0, 101, 10):
-                self._pause_event.wait()
-                if self._cancel_flag:
-                    self.db.update_queue_status(item_id, "キャンセル", float(pct))
+        def _run():
+            total_mb = 15.8 if self._mode == "動画" else 4.2
+            for p in range(0, 101, 5):
+                while self._paused and not self._stop_worker:
+                    time.sleep(0.1)
+                if self._stop_worker:
                     break
-                self.db.update_queue_status(item_id, "処理中", float(pct))
-                Clock.schedule_once(
-                    lambda _dt, p=pct, t=title: (
-                        setattr(self.progress_bar, "value", p),
-                        setattr(self.bottom_status_lbl, "text", f"処理中 ({p}%): {t}"),
-                    ),
-                    0,
-                )
-                time.sleep(0.15)
+                cur_mb = round(total_mb * p / 100.0, 1)
+                self._progress = p
+                self._size_text = f"(約 {cur_mb} MB / {total_mb} MB)"
+                self._dl_state_text = "ダウンロード中..." if p < 100 else "完了"
+                Clock.schedule_once(lambda _dt, pr=p, sz=self._size_text, st=self._dl_state_text: self._sync_progress_ui(pr, sz, st), 0)
+                time.sleep(0.12)
 
-            if not self._cancel_flag:
-                out_dir = Path(item["save_dir"])
-                out_dir.mkdir(parents=True, exist_ok=True)
-                marker = out_dir / f"{item['title']}.{item['fmt']}.stashed.txt"
-                try:
-                    marker.write_text(
-                        f"Title: {item['title']}\nURL: {item['source_url']}\nMode: {item['mode']}\nFormat: {item['fmt']}\nQuality: {item['quality']}\n",
-                        encoding="utf-8",
-                    )
-                except Exception:
-                    pass
-                self.db.move_queue_to_history(item_id, "完了")
+            if not self._stop_worker:
+                fname = (self.file_input.text or self._filename or self._media_title).strip()
+                self.db.add_history(fname, self._fmt, f"{total_mb} MB", self._url, self._mode, self._res if self._mode == "動画" else self._bitrate)
+                Clock.schedule_once(lambda _dt: self._reload_recent_history(), 0)
+            self._running = False
 
-        Clock.schedule_once(
-            lambda _dt: (
-                setattr(self.bottom_status_lbl, "text", "待機中（完了）" if not self._cancel_flag else "キャンセル済み"),
-                setattr(self.progress_bar, "value", 0),
-            ),
-            0,
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _sync_progress_ui(self, pct: int, size_txt: str, state_txt: str) -> None:
+        if not hasattr(self, "pct_lbl"):
+            return
+        self.pct_lbl.text = f"{pct}%"
+        self.size_lbl.text = size_txt
+        self.prog_bar.value = pct
+        self.state_lbl.text = f"↻ {state_txt}"
+
+    def _build_history_view(self) -> BoxLayout:
+        box = PanelBox(orientation="vertical", padding=12, spacing=8, size_hint=(1, 1))
+        top = BoxLayout(orientation="horizontal", size_hint_y=None, height=36)
+        top.add_widget(self._lbl("ダウンロード履歴", color=TEXT_DARK, bold=True, height=34))
+        clr = ActionBtn(text="履歴をクリア", font_name=self.font_name, size_hint_x=None, width=110)
+        clr.bind(on_press=lambda _b: (self.db.clear_history(), self.switch_page("history")))
+        top.add_widget(clr)
+        box.add_widget(top)
+
+        sv = ScrollView(size_hint_y=1)
+        col = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None)
+        col.bind(minimum_height=col.setter("height"))
+        for r in self.db.recent_history(limit=50):
+            row = PanelBox(orientation="horizontal", padding=8, spacing=8, size_hint_y=None, height=48)
+            row.add_widget(self._lbl(f"[{r['ext']}] {r['title']} ({r['size_label']})", color=TEXT_DARK, bold=True, height=30))
+            row.add_widget(self._lbl(r["created_at"], color=TEXT_SUB, size_hint_x=None, width=120, height=30, halign="right"))
+            col.add_widget(row)
+        sv.add_widget(col)
+        box.add_widget(sv)
+        return box
+
+    def _build_settings_view(self) -> BoxLayout:
+        box = PanelBox(orientation="vertical", padding=14, spacing=10, size_hint=(1, 1))
+        box.add_widget(self._lbl("設定", color=TEXT_DARK, bold=True, height=28))
+        row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=38)
+        row.add_widget(self._lbl("保存先フォルダ", color=TEXT_SUB, size_hint_x=None, width=110, height=36))
+        s_in = FieldInput(font_name=self.font_name, text=self.save_dir, multiline=False)
+        row.add_widget(s_in)
+        box.add_widget(row)
+        box.add_widget(Widget(size_hint_y=1))
+
+        save_b = ActionBtn(
+            text="保存",
+            font_name=self.font_name,
+            fill_color=ACCENT_BLUE,
+            text_color=TEXT_WHITE,
+            size_hint=(None, None),
+            size=(100, 36),
         )
 
-    def _page_history(self) -> Widget:
-        box = BoxLayout(orientation="vertical", spacing=8)
-        head = BoxLayout(orientation="horizontal", size_hint_y=None, height=38)
-        head.add_widget(self._lbl("ダウンロード履歴", color=TEXT_PRIMARY, bold=True, height=36))
-        clr_btn = StyledButton(text="履歴をクリア", font_name=self.font_name, size_hint_x=None, width=120)
-        clr_btn.bind(on_press=lambda _b: (self.db.clear_history(), self.switch_page("history")))
-        head.add_widget(clr_btn)
-        box.add_widget(head)
-
-        scroll = ScrollView()
-        list_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
-        list_box.bind(minimum_height=list_box.setter("height"))
-        rows = self.db.list_history()
-        if not rows:
-            card = CardBox(orientation="vertical", padding=12, size_hint_y=None, height=58)
-            card.add_widget(self._lbl("ダウンロード履歴はまだありません。", color=TEXT_MUTED, height=30))
-            list_box.add_widget(card)
-        else:
-            for r in rows:
-                card = CardBox(orientation="vertical", padding=10, spacing=4, size_hint_y=None, height=72)
-                card.add_widget(self._lbl(f"[{r['status']}] {r['title']}.{r['fmt']}  ({r['quality']})", color=TEXT_PRIMARY, bold=True, height=22))
-                card.add_widget(self._lbl(f"URL: {r['source_url']}  |  {r['completed_at']}", color=TEXT_MUTED, height=20))
-                list_box.add_widget(card)
-        scroll.add_widget(list_box)
-        box.add_widget(scroll)
-        return box
-
-    def _page_queue(self) -> Widget:
-        box = BoxLayout(orientation="vertical", spacing=8)
-        head = BoxLayout(orientation="horizontal", size_hint_y=None, height=38)
-        head.add_widget(self._lbl("キュー管理", color=TEXT_PRIMARY, bold=True, height=36))
-        clr_btn = StyledButton(text="キューをクリア", font_name=self.font_name, size_hint_x=None, width=130)
-        clr_btn.bind(on_press=lambda _b: (self.db.clear_queue(), self.switch_page("queue")))
-        head.add_widget(clr_btn)
-        box.add_widget(head)
-
-        scroll = ScrollView()
-        list_box = BoxLayout(orientation="vertical", spacing=8, size_hint_y=None)
-        list_box.bind(minimum_height=list_box.setter("height"))
-        items = self.db.list_queue()
-        if not items:
-            card = CardBox(orientation="vertical", padding=12, size_hint_y=None, height=58)
-            card.add_widget(self._lbl("現在のキューにアイテムはありません。", color=TEXT_MUTED, height=30))
-            list_box.add_widget(card)
-        else:
-            for it in items:
-                card = CardBox(orientation="vertical", padding=10, spacing=4, size_hint_y=None, height=74)
-                card.add_widget(self._lbl(f"#{it['id']} [{it['status']}] {it['title']}.{it['fmt']} — {int(it['progress'])}%", color=TEXT_PRIMARY, bold=True, height=22))
-                card.add_widget(self._lbl(f"{it['mode']} / {it['quality']}  |  {it['source_url']}", color=TEXT_MUTED, height=20))
-                list_box.add_widget(card)
-        scroll.add_widget(list_box)
-        box.add_widget(scroll)
-        return box
-
-    def _page_presets(self) -> Widget:
-        box = BoxLayout(orientation="vertical", spacing=8)
-        box.add_widget(self._lbl("プリセット管理", color=TEXT_PRIMARY, bold=True, height=30))
-
-        add_card = CardBox(orientation="horizontal", padding=10, spacing=8, size_hint_y=None, height=58)
-        preset_name = StyledInput(font_name=self.font_name, hint_text="プリセット名を入力...", multiline=False)
-        preset_mode = StyledSpinner(font_name=self.font_name, text="動画モード (Video)", values=("動画モード (Video)", "音声モード (Audio)"), size_hint_x=0.55)
-        save_p_btn = StyledButton(text="追加/更新", font_name=self.font_name, bg_color=ACCENT_BLUE, border_color=ACCENT_BLUE, size_hint_x=None, width=100)
-        save_p_btn.bind(
-            on_press=lambda _b: (
-                self.db.add_preset(preset_name.text.strip(), preset_mode.text, "mp3" if "音声" in preset_mode.text else "mp4", "320kbps" if "音声" in preset_mode.text else "1080p"),
-                self.switch_page("presets"),
-            ) if preset_name.text.strip() else None
-        )
-        add_card.add_widget(preset_name)
-        add_card.add_widget(preset_mode)
-        add_card.add_widget(save_p_btn)
-        box.add_widget(add_card)
-
-        scroll = ScrollView()
-        grid = GridLayout(cols=1, spacing=8, size_hint_y=None)
-        grid.bind(minimum_height=grid.setter("height"))
-        for p in self.db.list_presets():
-            card = CardBox(orientation="horizontal", padding=10, spacing=10, size_hint_y=None, height=60)
-            card.add_widget(self._lbl(f"{p['name']}  —  {p['mode']} / {p['fmt']} / {p['quality']}", color=TEXT_PRIMARY, height=34))
-            apply_btn = StyledButton(text="ホームに適用", font_name=self.font_name, size_hint=(None, None), size=(110, 36))
-            apply_btn.bind(on_press=lambda _b, pr=p: self._apply_preset_and_go_home(pr))
-            card.add_widget(apply_btn)
-            grid.add_widget(card)
-        scroll.add_widget(grid)
-        box.add_widget(scroll)
-        return box
-
-    def _apply_preset_and_go_home(self, pr: dict[str, Any]) -> None:
-        self.switch_page("home")
-        self.mode_spinner.text = pr["mode"]
-        self._on_mode_changed(self.mode_spinner, pr["mode"])
-        if pr["fmt"] in self.fmt_spinner.values:
-            self.fmt_spinner.text = pr["fmt"]
-        if pr["quality"] in self.quality_spinner.values:
-            self.quality_spinner.text = pr["quality"]
-        self.home_status_lbl.text = f"プリセット「{pr['name']}」を適用しました。"
-
-    def _page_settings(self) -> Widget:
-        card = CardBox(orientation="vertical", padding=14, spacing=10, size_hint_y=None, height=260)
-        card.add_widget(self._lbl("設定", color=TEXT_PRIMARY, bold=True, height=28))
-
-        row1 = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
-        row1.add_widget(self._lbl("既定の保存先", color=TEXT_MUTED, size_hint_x=None, width=115, height=38))
-        dir_in = StyledInput(font_name=self.font_name, text=self.save_dir, multiline=False)
-        row1.add_widget(dir_in)
-        card.add_widget(row1)
-
-        row2 = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=40)
-        row2.add_widget(self._lbl("同時処理数", color=TEXT_MUTED, size_hint_x=None, width=115, height=38))
-        conc_sp = StyledSpinner(font_name=self.font_name, text=str(self.concurrent_limit), values=("1", "2", "3"), size_hint_x=None, width=100)
-        row2.add_widget(conc_sp)
-        card.add_widget(row2)
-
-        card.add_widget(self._lbl(f"DBファイル: {self.db.db_path}", color=TEXT_MUTED, height=24))
-
-        save_btn = StyledButton(text="設定を保存", font_name=self.font_name, bg_color=ACCENT_BLUE, border_color=ACCENT_BLUE, size_hint=(None, None), size=(130, 38))
-
-        def _save(_b):
-            self.save_dir = dir_in.text.strip() or self.save_dir
-            self.concurrent_limit = int(conc_sp.text)
+        def _do_save(_b):
+            self.save_dir = s_in.text.strip() or self.save_dir
             self.db.set_setting("save_dir", self.save_dir)
-            self.db.set_setting("concurrent_limit", str(self.concurrent_limit))
-            self._show_popup("保存完了", "設定を保存しました。")
+            pop = Popup(
+                title="保存完了",
+                title_font=self.font_name or "Roboto",
+                content=self._lbl("保存先を更新しました。", color=TEXT_WHITE, halign="center"),
+                size_hint=(0.5, 0.3),
+            )
+            pop.open()
 
-        save_btn.bind(on_press=_save)
-        card.add_widget(save_btn)
-        return card
+        save_b.bind(on_press=_do_save)
+        box.add_widget(save_b)
+        return box
 
-    def _page_about(self) -> Widget:
-        card = CardBox(orientation="vertical", padding=14, spacing=8, size_hint_y=None, height=200)
-        card.add_widget(self._lbl("アプリ情報", color=TEXT_PRIMARY, bold=True, height=28))
-        card.add_widget(self._lbl("TubeStash v2.0 — メディア管理・取得ツール (Kivy Android)", color=TEXT_PRIMARY, height=24))
-        card.add_widget(self._lbl("ホーム / ダウンロード履歴 / キュー管理 / プリセット / 設定 対応", color=TEXT_MUTED, height=24))
-        card.add_widget(self._lbl(f"データ保存ディレクトリ: {self.data_dir}", color=TEXT_MUTED, height=38))
-        return card
+    def _build_about_view(self) -> BoxLayout:
+        box = PanelBox(orientation="vertical", padding=14, spacing=8, size_hint=(1, 1))
+        box.add_widget(self._lbl("TubeStash について", color=TEXT_DARK, bold=True, height=28))
+        box.add_widget(self._lbl("メディア管理・取得ツール（Android Kivy）", color=TEXT_SUB, height=24))
+        box.add_widget(self._lbl(f"データ保存先: {self.data_dir}", color=TEXT_SUB, height=24))
+        box.add_widget(Widget(size_hint_y=1))
+        return box
 
 
 if __name__ == "__main__":
