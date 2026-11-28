@@ -35,7 +35,7 @@ jobs:
           mkdir -p /home/runner/.buildozer/android/platform
           ln -sfn /usr/local/lib/android/sdk/ndk/27.3.13750724 /home/runner/.buildozer/android/platform/android-ndk-r28c
           set -o pipefail
-          buildozer android debug 2>&1 | tee build.log || (echo "=== LAST 60 LINES ==="; tail -n 60 build.log; exit 1)
+          buildozer android debug 2>&1 | tee build.log || (echo "=== REAL ERRORS ==="; grep -vE "^#     " build.log | grep -iE "error:|autoreconf|configure\.ac|exception|failed|undefined macro|no such file" | tail -n 25; exit 1)
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
