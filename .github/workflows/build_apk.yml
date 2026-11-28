@@ -30,10 +30,8 @@ jobs:
         env:
           BUILDOZER_WARN_ON_ROOT: "1"
         run: |
-          export ANDROIDSDK="/usr/local/lib/android/sdk"
-          export ANDROIDNDK="/usr/local/lib/android/sdk/ndk/27.3.13750724"
-          export ANDROID_HOME="/usr/local/lib/android/sdk"
-          export ANDROID_NDK_HOME="/usr/local/lib/android/sdk/ndk/27.3.13750724"
+          mkdir -p /home/runner/.buildozer/android/platform
+          ln -sfn /usr/local/lib/android/sdk/ndk/27.3.13750724 /home/runner/.buildozer/android/platform/android-ndk-r28c
           buildozer android debug
 
       - name: Upload APK artifact
